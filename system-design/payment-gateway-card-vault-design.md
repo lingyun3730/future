@@ -584,6 +584,81 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | 退款或 capture 还需要卡号吗？ | 一般用银行返回的引用，不需要卡号；需要时用 token 通过 Bank Adapter 换 | Usually not. We use the reference the bank gave us. If we need the card, the bank adapter swaps the token for it. |
 | 如果商户不用 hosted fields，直接传卡号？ | 只对合格商户开放，在入口立刻转给 vault，关掉该接口的请求体日志；双方 PCI 范围变大 | Only for qualified merchants. We pass the number to the vault at the edge, turn off body logging for that endpoint, and both sides have a bigger compliance scope. |
 
+## 9.5 练习过的追问：口语版（每题约 40–60 秒）
+
+> 用法：先一句话给结论，再讲理由，最后一句 trade-off。数字（200ms、30 秒等）是举例，真实值以面试官或业务为准。
+
+**Q1. 为什么先插入 PENDING，再调银行？**
+> "Because I want a record before any side effect. Say I call the bank first, and the service crashes right after the bank charges the card. When we come back, we have no idea that payment ever happened. Then the merchant retries, and we charge the customer twice. So I insert a PENDING row first. If we crash, the recovery worker finds that row and asks the bank using the same payment id. The cost is one extra database write, but it's worth it for money."
+
+**Q2. 银行超时了，返回什么？**
+> "I don't say it failed, because on a timeout we really don't know. The bank may have charged the card already. So I keep the payment PENDING and return 202 with the payment id. If I said declined, the merchant might retry with a new key and double charge. Later, the recovery worker asks the bank with the same payment id, and the merchant gets the final result by webhook, or by polling GET. If it's still unknown after a long time, we alert and use the bank's daily report to reconcile."
+
+**Q3. 两个相同的 Idempotency-Key 同时到，怎么办？**
+> "I use a unique constraint on merchant id plus idempotency key. I don't do check-then-insert, because two requests could both find nothing and both insert. With the constraint, one insert wins and processes the payment. The other one reads the saved record: if it's finished, it gets the same result, and if it's still running, it gets 202. If the same key comes with a different request body, I compare the request hash and return 409. The key is per merchant, so two merchants can use the same key."
+
+**Q4. 恢复 worker 和原请求同时处理同一笔，怎么办？**
+> "There are three layers. First, a worker claims the row with a lease: it sets lease owner and lease until, only if the status is PENDING and the old lease has expired. If one row is updated, it owns it. If the worker crashes, the lease expires and another worker takes over. Second, the final update is conditional on status PENDING and my own lease owner, so only one writer wins. Third, both use the same payment id with the bank, so the bank charges once and returns the same result. A slow worker that comes back late updates zero rows and just drops its result."
+
+**Q5. Vault 变慢了（p99 从 20ms 到 3 秒），怎么办？**
+> "Let me check the direction first: do you want the callers, or the vault itself? I'll start with the callers. I use a short timeout, a separate connection pool for the vault, and a circuit breaker. I never bypass the vault. For new payments I return 503 with Retry-After, and the merchant retries with the same idempotency key, with backoff. Payments already in flight stay PENDING, and the worker retries. But this only stops the bleeding. For the root cause I check the metrics. If it's the instances, I scale out, since the vault is stateless. If it's the database, I add read replicas. If it's KMS, I cache data keys in memory with a short TTL."
+
+**Q6. 风控服务挂了或很慢，怎么办？**
+> "Risk is on the critical path, so I use a short timeout, around 200 milliseconds, plus a circuit breaker and its own connection pool. If it's down, I fail open, because a risk outage shouldn't stop all payments, and the bank has its own checks. But I add simple local rules: amount limits, a blocklist, and rate limits per merchant and card. I mark the payment UNSCORED and alert. For high-risk merchants, I fail closed instead. The risk decision is saved on the payment, so a retry doesn't score again. The trade-off is some fraud may slip through during the outage."
+
+**Q7. 风控拒绝了，但商户说是好客户，要人工放行？**
+> "I never change a finished payment. The old key is tied to the saved DECLINED result, so a retry with that key just returns the same answer. If the merchant says it's a good customer, the risk team reviews it. If they agree, they add a narrow rule, for example for this merchant and this card fingerprint, with an expiry date. Only the risk team can do that, and every change is audited: who, when, and why. Then the merchant creates a new payment with a new key, and it goes through risk again. The customer has to try again, but there's no bypass that fraudsters can abuse."
+
+**Q8. 商户的 webhook 一直不响应？**
+> "Webhooks are at least once. I write the status change and the event in one transaction, using an outbox, so we never lose an event. The worker sends it with a short timeout and an HMAC signature. On failure, it retries with exponential backoff and jitter, up to a limit. After that the event goes to a failed state, and the merchant can resend it from the dashboard. I alert on the failure rate and on the age of the oldest undelivered event. Each merchant has its own limit, so one slow merchant doesn't block others. The merchant dedupes by event id, and can always poll GET payment, because a webhook is just a notification, not the source of truth."
+
+**一次性 token 的一句话（Q 之外）：**
+> "A one-time token is created each time the user types a card, and it expires quickly. If the merchant wants to save the card, it exchanges it for a long-lived card token."
+
+**Q 的共同模板：** 结论 → 为什么 → 失败怎么办 → trade-off。
+
+## 9.6 开场和引导结构：先拆成两部分，再各讲重点，最后 deep dive
+
+**五步：**
+1. **Clarify（30 秒）**：问 3–4 个关键问题。
+2. **拆成两部分**：一句话说清主线和分法。
+3. **每部分先讲重点（不展开）**：每部分 3–4 个要点。
+4. **总结 + 确认**："Does this match what you had in mind?"
+5. **Deep dive**：让面试官选，或自己挑风险最大的 2–3 点展开。
+
+**为什么这样讲：** 面试官先看到全貌，不会迷路；他随时可以打断，指定你深入哪一块；你也不会一上来就陷进细节。
+
+**本题的分法：**
+- Part A：卡数据怎么存、怎么保护（vault）。
+- Part B：支付怎么保证状态正确（幂等、PENDING、恢复）。
+- 主线：卡号只走浏览器 → vault，其他系统只见 token。
+
+**口语稿：**
+> **Clarify.** "Before I start, a few questions. How many merchants and what QPS? Do merchants save cards for later, like subscriptions? Is risk in-house or a third party? Does the bank support an idempotency reference?"
+>
+> **Split into two.** "I'll split this into two parts. Part A is how we store and protect card data. Part B is how we keep the payment state correct. The key rule is that the card number never goes through our payment service. Only the vault and the bank adapter ever see it."
+>
+> **Part A, key points.** "The user types the card into the vault's iframe, so the merchant never sees it. The vault encrypts it with envelope encryption, and returns a random token. Only the bank adapter can turn the token back into a card number, and every access is audited."
+>
+> **Part B, key points.** "The merchant sends only the token and an idempotency key. I insert a PENDING row first, with a unique constraint. Then I check risk, call the bank, and update the status with a conditional update. If the bank times out, the payment stays PENDING, and a recovery worker confirms it later. Webhooks are sent from an outbox."
+>
+> **Confirm and deep dive.** "That's the overview. Does this match what you had in mind? I can go deeper on the vault, on idempotency and recovery, or on risk. Which one do you prefer?"
+
+**拆分的通用套路（换题也能用）：**
+| 题目类型 | 可以拆成 |
+| --- | --- |
+| 支付系统 | 数据保护 + 状态正确 |
+| 短链接 / 缓存类 | 写路径 + 读路径 |
+| 消息 / 通知 | 生产（可靠写入）+ 消费（可靠投递） |
+| 任何系统 | 正常流程 + 失败流程 |
+
+**被追问时的回答形状：** 结论 → 为什么 → 失败怎么办 → trade-off（见 §9.5）。
+
+**容易犯的错：**
+- 一上来就讲细节（加密算法、表结构），没有全貌。
+- 拆成三四块以上，听的人记不住；**两块最清楚**。
+- 总结后不问面试官，错过引导 deep dive 的机会。
+
 ## 10. 待确认（不要编）
 
 - [TODO] 你们实际的 vault、风控和 Bank Adapter 的做法，和上面是否一致。
