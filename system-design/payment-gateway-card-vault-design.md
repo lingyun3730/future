@@ -670,6 +670,15 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 >
 > **Confirm and deep dive.** "That's the overview. Does this match what you had in mind? I can go deeper on the vault, on idempotency and recovery, or on risk. Which one do you prefer?"
 
+**你自己的版本（模拟面试里讲的，只改了几处小语法）：**
+> "Let me start. I will split the system into two parts: part 1 is how we store and protect card data, and part 2 is how we keep the payment state correct. The key rule is that the card number should never go through the payment gateway service. Only the vault and the bank adapter ever see it.
+>
+> In part 1, we use a separate card vault to manage the card information. It has its own network, database and credentials. The user types the card into the vault's iframe, so the merchant never sees it. The vault uses envelope encryption and returns a random token tied to the merchant. Only the bank adapter can retrieve the card information from the vault, through mTLS, and every call is audited.
+>
+> In part 2, the merchant sends a request with an idempotency key and the card token. We claim the key by inserting a payment record in PENDING status, with a unique constraint on the key and the merchant id. Then the payment service calls the risk service to perform the risk check, and then calls the bank with the payment id. Once we get the bank response, the payment service updates the status with a conditional update. If the bank times out, the payment stays PENDING, and a recovery worker confirms it later. Webhooks are sent from an outbox.
+>
+> That's just the overview. Does it match what you had in mind? We can go deeper on either part."
+
 **拆分的通用套路（换题也能用）：**
 | 题目类型 | 可以拆成 |
 | --- | --- |
