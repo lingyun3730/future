@@ -617,6 +617,48 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 
 **Q 的共同模板：** 结论 → 为什么 → 失败怎么办 → trade-off。
 
+## 9.6 开场和引导结构：先拆成两部分，再各讲重点，最后 deep dive
+
+**五步：**
+1. **Clarify（30 秒）**：问 3–4 个关键问题。
+2. **拆成两部分**：一句话说清主线和分法。
+3. **每部分先讲重点（不展开）**：每部分 3–4 个要点。
+4. **总结 + 确认**："Does this match what you had in mind?"
+5. **Deep dive**：让面试官选，或自己挑风险最大的 2–3 点展开。
+
+**为什么这样讲：** 面试官先看到全貌，不会迷路；他随时可以打断，指定你深入哪一块；你也不会一上来就陷进细节。
+
+**本题的分法：**
+- Part A：卡数据怎么存、怎么保护（vault）。
+- Part B：支付怎么保证状态正确（幂等、PENDING、恢复）。
+- 主线：卡号只走浏览器 → vault，其他系统只见 token。
+
+**口语稿：**
+> **Clarify.** "Before I start, a few questions. How many merchants and what QPS? Do merchants save cards for later, like subscriptions? Is risk in-house or a third party? Does the bank support an idempotency reference?"
+>
+> **Split into two.** "I'll split this into two parts. Part A is how we store and protect card data. Part B is how we keep the payment state correct. The key rule is that the card number never goes through our payment service. Only the vault and the bank adapter ever see it."
+>
+> **Part A, key points.** "The user types the card into the vault's iframe, so the merchant never sees it. The vault encrypts it with envelope encryption, and returns a random token. Only the bank adapter can turn the token back into a card number, and every access is audited."
+>
+> **Part B, key points.** "The merchant sends only the token and an idempotency key. I insert a PENDING row first, with a unique constraint. Then I check risk, call the bank, and update the status with a conditional update. If the bank times out, the payment stays PENDING, and a recovery worker confirms it later. Webhooks are sent from an outbox."
+>
+> **Confirm and deep dive.** "That's the overview. Does this match what you had in mind? I can go deeper on the vault, on idempotency and recovery, or on risk. Which one do you prefer?"
+
+**拆分的通用套路（换题也能用）：**
+| 题目类型 | 可以拆成 |
+| --- | --- |
+| 支付系统 | 数据保护 + 状态正确 |
+| 短链接 / 缓存类 | 写路径 + 读路径 |
+| 消息 / 通知 | 生产（可靠写入）+ 消费（可靠投递） |
+| 任何系统 | 正常流程 + 失败流程 |
+
+**被追问时的回答形状：** 结论 → 为什么 → 失败怎么办 → trade-off（见 §9.5）。
+
+**容易犯的错：**
+- 一上来就讲细节（加密算法、表结构），没有全貌。
+- 拆成三四块以上，听的人记不住；**两块最清楚**。
+- 总结后不问面试官，错过引导 deep dive 的机会。
+
 ## 10. 待确认（不要编）
 
 - [TODO] 你们实际的 vault、风控和 Bank Adapter 的做法，和上面是否一致。
