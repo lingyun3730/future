@@ -612,6 +612,20 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 **Q8. 商户的 webhook 一直不响应？**
 > "Webhooks are at least once. I write the status change and the event in one transaction, using an outbox, so we never lose an event. The worker sends it with a short timeout and an HMAC signature. On failure, it retries with exponential backoff and jitter, up to a limit. After that the event goes to a failed state, and the merchant can resend it from the dashboard. I alert on the failure rate and on the age of the oldest undelivered event. Each merchant has its own limit, so one slow merchant doesn't block others. The merchant dedupes by event id, and can always poll GET payment, because a webhook is just a notification, not the source of truth."
 
+**Q9. Token 被偷了（比如商户页面被注入恶意脚本），能干什么？**
+> "A stolen token alone is not very useful, and I limit it in layers. First, it's random, so you can't work out the card number from it. Second, it's tied to one merchant, and it expires fast, about 15 minutes. Third, it can only be used for one payment: the first time it's used, the vault binds it to that payment id with a conditional update, so a different payment can't use it. Fourth, only the bank adapter can turn it back into a card number. On top of that, the caller needs the merchant's API key, and risk checks and rate limits still apply. So the damage is small and short."
+
+**Q10. 每天 8000 万行，数据库怎么扩？分片后幂等怎么办？**
+> "I scale step by step. First, indexes and short transactions, then read replicas, and move old data to an archive. When one database isn't enough, I shard. At creation there's no payment id yet, so I route by a hash of merchant id and idempotency key. A retry has the same key, so it always lands on the same shard, and the unique constraint catches the duplicate. I also put the shard id into the payment id, like pay_shard_random, so GET and the recovery worker go straight to the right shard. A nice side effect is that a big merchant is spread out, so there's no hot shard. The cost is that merchant reports scan many shards, so I feed a separate reporting database from the outbox, and it's eventually consistent. To make resharding easier, I use many logical shards on a few physical databases."
+
+**开场 Clarify 多加一问：** "Do merchants save cards for later, like subscriptions?" 它决定要不要长期 card token。
+
+**常见错误（模拟面试里出现过）：**
+- 被问"token 本身"，却去讲 API key。先答被问的，再补外层保护。
+- "token 不能反推出商户"：应该说**不能反推出卡号**。
+- 大商户被打散是**好处**（无热点），代价是报表要跨分片。
+- 每题第一句直接给结论，最后一句说 trade-off。
+
 **一次性 token 的一句话（Q 之外）：**
 > "A one-time token is created each time the user types a card, and it expires quickly. If the merchant wants to save the card, it exchanges it for a long-lived card token."
 
