@@ -618,6 +618,18 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 **Q10. 每天 8000 万行，数据库怎么扩？分片后幂等怎么办？**
 > "I scale step by step. First, indexes and short transactions, then read replicas, and move old data to an archive. When one database isn't enough, I shard. At creation there's no payment id yet, so I route by a hash of merchant id and idempotency key. A retry has the same key, so it always lands on the same shard, and the unique constraint catches the duplicate. I also put the shard id into the payment id, like pay_shard_random, so GET and the recovery worker go straight to the right shard. A nice side effect is that a big merchant is spread out, so there's no hot shard. The cost is that merchant reports scan many shards, so I feed a separate reporting database from the outbox, and it's eventually consistent. To make resharding easier, I use many logical shards on a few physical databases."
 
+**Q11. 银行扣了钱，但我们记成 DECLINED 或 PENDING，怎么发现和修复？**
+> "I do a daily reconciliation. I match the bank's settlement file with our records, using the payment id as the bank reference, plus amount and currency. I look for four cases: the bank charged but we don't have it, we have it but the bank doesn't, the amount is different, and duplicates. For a PENDING payment, I just set the real status and send a webhook. But a finished payment never changes silently. If the bank charged and we show DECLINED, I refund or reverse it, with an audit record and an approval, and I tell the merchant. The job is safe to re-run. We alert on the mismatch count, and unclear cases go to a manual queue. Then we find the root cause and fix it."
+
+**Q12. 退款：商户超时重试，还有两个部分退款同时来，怎么不超额、不重复？**
+> "Refund has its own idempotency, and I reserve the amount before calling the bank. First, I insert a refund row as PENDING, with a unique constraint on merchant id and idempotency key, so a retry returns the same refund. Then I reserve the amount with one atomic update on the payment: add to refund_pending only if captured minus refunded minus pending is enough. If zero rows change, I reject it. For example, with 70 captured, a 30 refund reserves first, and a 50 refund sees only 40 left, so it's rejected. Then I call the bank with the refund id as the reference. On success, pending moves to refunded. If the bank declines, I release the reservation. If it times out, I keep the reservation and the recovery worker checks. The cost is that money is held for a short time."
+
+**Q13. 接入三家银行，A 银行变慢或宕机，怎么办？**
+> "I define one adapter interface, and write one implementation per bank. Each one maps the bank's error codes into three results: approved, declined, or unknown. Each bank has its own timeout, connection pool and circuit breaker, so a slow bank can't use up all the resources. Routing is by configuration: a primary bank and a backup, based on the merchant's contract. When Bank A is down, I switch to Bank B only if the request definitely didn't reach A, for example the circuit is open or the connection was refused. If it timed out, the result is unknown, so I don't switch. It stays PENDING with A, and the worker asks A with the same reference. I store the bank id on each payment, so recovery and refunds go to the same bank. The backup may cost more, so it's only a fallback."
+
+**金句：** "Fail over only when we are sure the first bank did not see the request."
+**判断原则：** 凡是"切换 / 重试"，先问"对方有没有可能已经处理了"。
+
 **开场 Clarify 多加一问：** "Do merchants save cards for later, like subscriptions?" 它决定要不要长期 card token。
 
 **常见错误（模拟面试里出现过）：**
