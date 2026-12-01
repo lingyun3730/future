@@ -780,34 +780,159 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 
 **Q 的共同模板：** 结论 → 为什么 → 失败怎么办 → trade-off。
 
-## 9.6 开场和引导结构：先拆成两部分，再各讲重点，最后 deep dive
+## 9.6 完整模拟：从开场到结束
 
-**五步：**
-1. **Clarify（30 秒）**：问 3–4 个关键问题。
-2. **拆成两部分**：一句话说清主线和分法。
-3. **每部分先讲重点（不展开）**：每部分 3–4 个要点。
-4. **总结 + 确认**："Does this match what you had in mind?"
-5. **Deep dive**：让面试官选，或自己挑风险最大的 2–3 点展开。
+**练习题：** “Design a global payment gateway for multiple merchants.”
 
-**为什么这样讲：** 面试官先看到全貌，不会迷路；他随时可以打断，指定你深入哪一块；你也不会一上来就陷进细节。
+**怎么用：** 这是基于我们设计的练习，不代表真实面试题或面试官答案。先按下面的顺序讲，再让面试官选择深挖；被打断时先回答问题。短句是口语提示，不用逐字背诵。
 
-**本题的分法：**
-- Part A：卡数据怎么存、怎么保护（vault）。
-- Part B：支付怎么保证状态正确（幂等、PENDING、恢复）。
-- 主线：卡号只走浏览器 → vault，其他系统只见 token。
+**流程：** Clarify -> 确认假设 -> 一边画图一边讲正常流程 -> Deep dive -> 取舍和总结 -> 面试官提问 / 你提问。
 
-**口语稿：**
-> **Clarify.** "Before I start, a few questions. How many merchants and what QPS? Do merchants save cards for later, like subscriptions? Is risk in-house or a third party? Does the bank support an idempotency reference?"
+**时间示例：** 如果有 50 分钟，可用约 5 分钟确认需求、10 分钟画图和走流程、25 分钟 deep dive、5 分钟总结、5 分钟 questions；真实时间按面试官的安排调整。
+
+### Step 1：Clarify——先问，不要直接假设
+
+开场：
+
+> "Before I start, I want to confirm the scope and requirements. I'll ask a few questions first."
+
+| 问什么 | 简单英语 |
+| --- | --- |
+| 角色和范围：PSP 还是商户？先做哪些支付操作？ | "Are we building a PSP for multiple merchants? Should I focus on authorization first, or also cover capture, void and refund?" |
+| 规模和延迟：平均、峰值、突发持续多久？ | "How much traffic should we expect? What are the peak traffic and latency target?" |
+| 收卡和存卡：浏览器还是商户后端？以后要存卡吗？ | "Does the customer enter card details in our hosted fields? Do merchants need to save cards for later?" |
+| 银行能力：是否支持幂等和查单？ | "Do the banks support idempotent requests and status lookup?" |
+| 全球和范围外：区域故障有什么要求？哪些不展开？ | "What should happen if a region is down? Should I leave settlement and FX out for now?" |
+
+根据对方回答追问，不必一次机械问完。如果没有给数字，可以主动提出**示例假设**，例如平均 2,000 TPS、峰值 20,000 TPS、内部 p99 目标 150ms；说明这些不是已知要求，且需要定义延迟包含哪些调用、突发持续时间和容量。也可以用 §1 的较小规模假设，不要同时把两组当成真实需求。
+
+**示例假设，不是面试官的真实回答：** 我们站在 PSP 侧，先设计多商户的卡支付授权；商户可查支付并接收 webhook；浏览器通过 hosted fields 收卡；先不展开结算和 FX。银行是否支持幂等或查单仍待确认。
+
+> "I'll start with card authorization for multiple merchants. I'll cover card security, payment status, retries and webhooks. I'll leave settlement and FX out for now. Does that match what you had in mind?"
+
+如果面试官要求完整生命周期，就确认 capture、void 和 refund 的范围，在主流程后展开 §4.8；不要假设 authorization 已经完成扣款或结算。
+
+### Step 2：给路线图，再画图
+
+先用你熟悉的两部分给面试官路标：
+
+> "I'll split the design into two parts. First, how we store and protect card data. Second, how we keep the payment state correct. I'll draw the main flow first, then go deeper into failures and trade-offs."
+
+**按下面顺序画，边画边讲，不用一开始画完所有细节：**
+
+1. 画 `Customer / Browser -> Card Vault`，画回来的 token；再画 `Merchant -> API Gateway -> Payment Service`。
+2. 画 Payment DB、Risk Service、Bank Adapter 和 Bank；在 Payment DB 内标出 outbox。
+3. 画 Recovery Worker 和 Webhook Worker；最后才按需要补 Kafka、更多银行和区域。
+
+```text
+ Browser --card details--> Card Vault --token--> Browser --token--> Merchant
+
+ Merchant --token + idempotency key--> API Gateway --> Payment Service
+                                                        |     |       |
+                                                        v     v       v
+                                                  Payment DB  Risk    Bank Adapter --> Bank
+                                               (payments + outbox)          |
+                                                                            v
+                                                                      Card Vault
+                                                                     (detokenize)
+
+ Recovery Worker --> Payment DB (scan pending payments)
+ Recovery Worker --> Bank Adapter --> same Bank (check status)
+ Payment DB (outbox) --> Webhook Worker --> Merchant
+```
+
+图中线条表示**关系和调用**，不是所有步骤同时执行。Payment Service 在调用 Bank Adapter 前先保存 PENDING；Bank Adapter 按本设计向 vault 取卡号。只有 payment 状态更新和 outbox 写入在同一个 Payment DB 事务；银行调用不在该事务里。Kafka 是可选扩展，不在第一版图里。
+
+### Step 3：沿着图走一笔正常支付
+
+一边指着图，一边按顺序讲：
+
+> "The customer enters the card details in the vault's hosted fields. The vault encrypts the card number and returns a token. The merchant sends the token, amount and idempotency key to our API gateway."
 >
-> **Split into two.** "I'll split this into two parts. Part A is how we store and protect card data. Part B is how we keep the payment state correct. The key rule is that the card number never goes through our payment service. Only the vault and the bank adapter ever see it."
+> "The gateway authenticates the merchant and applies rate limits. The payment service validates the request and saves a PENDING payment. We use a unique constraint on the merchant id and idempotency key to handle duplicate requests."
 >
-> **Part A, key points.** "The user types the card into the vault's iframe, so the merchant never sees it. The vault encrypts it with envelope encryption, and returns a random token. Only the bank adapter can turn the token back into a card number, and every access is audited."
+> "Next, we check risk and choose a bank. The bank adapter gets the card number from the vault and calls the bank. We save the bank id and our reference so we know where to check later."
 >
-> **Part B, key points.** "The merchant sends only the token and an idempotency key. I insert a PENDING row first, with a unique constraint. Then I check risk, call the bank, and update the status with a conditional update. If the bank times out, the payment stays PENDING, and a recovery worker confirms it later. Webhooks are sent from an outbox."
->
-> **Confirm and deep dive.** "That's the overview. Does this match what you had in mind? I can go deeper on the vault, on idempotency and recovery, or on risk. Which one do you prefer?"
+> "If the bank gives us a clear result, we update the payment and return it to the merchant. In the same database transaction, we also save an outbox event. A worker sends the webhook."
 
-**你自己的版本（模拟面试里讲的，只改了几处小语法）：**
+**顺手写 API 和状态**，不需要一开始展开所有字段：
+
+```text
+POST /v1/payments   + Idempotency-Key -> payment_id, status
+GET  /v1/payments/{payment_id}       -> status
+
+PENDING -> AUTHORIZED / DECLINED
+        -> PENDING if the bank result is unknown
+```
+
+这是**授权**状态机：`AUTHORIZED` 不是 capture 或 settlement。校验无效请求可返回 `422`；相同 key、不同请求本设计返回 `409`；结果未知返回 `202`。
+
+**讲完先停下来确认：**
+
+> "That's the main flow. Does this match what you had in mind? I can go deeper into card security, payment recovery, or another part."
+
+### Step 4：Deep dive——选两块，不要一次讲完所有话题
+
+**A. Card security：为什么这样设计？**
+
+> "I keep card numbers in a separate vault to reduce the number of systems that can access them. The vault encrypts the card number, and the keys are managed separately. The payment service stores the token and last four digits, not the full number. Only the bank adapter can request the card number for a bank call, and access is audited."
+>
+> "The trade-off is that the vault is on the critical path. If it is unavailable, we don't bypass it. A payment that is already created stays pending, and the worker can resume the right step later."
+
+补充：TLS 保护传输，内部按需要用 mTLS；加密保护存储。Hosted fields 和隔离有助于缩小 PCI 范围，但具体范围需要按实际环境评估。
+
+**B. Payment correctness：重试和银行超时怎么办？**
+
+> "First, we save the payment as PENDING before calling the bank. If the merchant retries with the same key and the same request, we return the existing result or 202 if it is still processing. If the request is different, we return 409."
+>
+> "If the bank times out, we don't know whether it processed the payment. We keep it PENDING and return 202. A recovery worker picks it up later and checks the same bank using the saved reference. If we get a clear result, we update the payment and save an outbox event in the same transaction."
+>
+> "A reference is not always an idempotency key. I need to check what the bank supports. If we cannot safely retry or confirm the result, we keep it unknown and use reconciliation or manual review. The trade-off is that some payments stay pending longer."
+
+被问 worker 怎么扫：按内部阶段和 `next_check_at` 查到期记录、分批领取、事务外查询银行、退避重试；lease 或条件更新不能单独保证银行只处理一次，详见 §4.6。
+
+**C. 如果面试官换方向：**
+
+| 方向 | 先说一句什么 | 再看 |
+| --- | --- | --- |
+| Webhook / Kafka / DLQ | "I start with a worker reading the outbox. If several services need the event, I can add Kafka. Failed events are kept for investigation and replay." | §4.6、§9.5 Q8 |
+| Capture / void / refund | "I keep the payment and its operations separately, and reserve the amount before calling the bank." | §4.8、§9.5 Q12、§9.7 Q3 |
+| 多银行与超时 | "I choose a bank using the merchant config and payment details. I only switch if I know the first bank could not have processed the request." | §4.7、§9.5 Q13 |
+| 扩容 / 热商户 | "I first measure the bottleneck. If we need sharding, I make sure retries still reach the same shard." | §6.2.1、§9.5 Q10 |
+| 全球多区域 | "I choose one region to update each payment. If I cannot safely transfer ownership, I pause that payment." | §1.1、§9.7 Q6 |
+
+### Step 5：总结和 trade-offs
+
+面试快结束时，简短回到需求，不要重新讲完整流程：
+
+> "To summarize, the vault protects card data, and the payment service keeps the payment state. We use idempotency and recovery to handle retries and unknown bank results. The main trade-offs are the extra vault call and the extra work for recovery and webhooks. For reporting and notifications, we accept some delay instead of adding them to the payment path."
+
+如果时间允许，可补充监控：成功率、银行延迟、最老 PENDING、webhook 失败和死信告警。跨区域分区时，不能为了入口可用而对无法安全持久化或确认写入权的支付假装已接受。
+
+### Step 6：最后的 questions
+
+**面试官可能问你**（每次先回答问题本身，再讲原因和取舍）：
+
+1. “What happens if the bank times out?” -> 保持 PENDING、同一家银行查单；§9.5 Q2。
+2. “Can two retries charge the customer twice?” -> 本地唯一约束防重复创建，但银行侧安全重试要看其幂等保证；§9.5 Q3–Q4。
+3. “Why send a webhook if the merchant already has the response?” -> 同步响应可能丢失，统一通知；代价是商户需要去重；§4.6 B。
+4. “What if capture and void arrive at the same time?” -> 短事务检查状态并预留，冲突操作不发银行；§9.7 Q3。
+5. “What if one merchant is much larger or slower than others?” -> 按商户限流和并发隔离，监控热点；§4.6 E、§6.2.1。
+
+第 3 题口语版：
+
+> "The HTTP response might be lost even after we save the result. A webhook gives the merchant another way to get the final status. We save the event with the status update, then retry delivery if needed. The trade-off is that the merchant may receive a duplicate and needs to deduplicate it."
+
+**如果面试官最后问 “Do you have any questions for me?”** 选 1–2 个与讨论相关的问题即可，不假设对方一定能透露内部设计：
+
+> "Which part of this design would you explore further with more time?"
+>
+> "What are the main reliability challenges for the team working on payments?"
+
+**记忆主线：** 先确认 -> 画正常流程 -> 保存 PENDING -> 调银行 -> 处理 UNKNOWN -> outbox 通知 -> 按追问深入。回答追问用：**结论 -> 原因 -> 失败怎么办 -> 取舍**。
+
+**你之前自己讲的开场（保留）：**
+
 > "Let me start. I will split the system into two parts: part 1 is how we store and protect card data, and part 2 is how we keep the payment state correct. The key rule is that the card number should never go through the payment gateway service. Only the vault and the bank adapter ever see it.
 >
 > In part 1, we use a separate card vault to manage the card information. It has its own network, database and credentials. The user types the card into the vault's iframe, so the merchant never sees it. The vault uses envelope encryption and returns a random token tied to the merchant. Only the bank adapter can retrieve the card information from the vault, through mTLS, and every call is audited.
@@ -816,24 +941,9 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 >
 > That's just the overview. Does it match what you had in mind? We can go deeper on either part."
 
-**拆分的通用套路（换题也能用）：**
-| 题目类型 | 可以拆成 |
-| --- | --- |
-| 支付系统 | 数据保护 + 状态正确 |
-| 短链接 / 缓存类 | 写路径 + 读路径 |
-| 消息 / 通知 | 生产（可靠写入）+ 消费（可靠投递） |
-| 任何系统 | 正常流程 + 失败流程 |
-
-**被追问时的回答形状：** 结论 → 为什么 → 失败怎么办 → trade-off（见 §9.5）。
-
-**容易犯的错：**
-- 一上来就讲细节（加密算法、表结构），没有全貌。
-- 拆成三四块以上，听的人记不住；**两块最清楚**。
-- 总结后不问面试官，错过引导 deep dive 的机会。
-
 ## 9.7 Global PSP 扩展：简单英语串关键词
 
-**怎么练：先把整个流程讲顺，再练关键追问。** 不需要一口气讲完所有细节，也不需要逐字背诵；记住下面的主线和每段第一句。数字和范围都是例子，要先和面试官确认。
+**怎么练：** §9.6 是完整演练；这里是短版复述和追问卡。先把整个流程讲顺，再练关键追问，不需要逐字背诵。数字和范围都是例子，要先和面试官确认。
 
 ### 一条主线：1–2 分钟概览
 
