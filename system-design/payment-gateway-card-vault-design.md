@@ -46,7 +46,7 @@ Part B 支付状态（正确性）：幂等键 -> 先落库 PENDING -> 风控 ->
 | --- | --- | --- |
 | token 和加密有什么区别？ | token 是随机编号，和卡号没有数学关系，只能查 vault；加密的密文有密钥就能解开 | "A token is a random ID with no link to the card number, so you can only look it up in the vault. Encrypted data can be decrypted with the key." |
 | token 被偷了怎么办？ | 单独没用：它绑定商户，只有 Bank Adapter 能还原，一次性 token 很快过期 | "A stolen token is not useful alone. It belongs to one merchant, only the bank adapter can turn it back into a card number, and one-time tokens expire quickly." |
-| vault 挂了怎么办？ | 不绕过。返回可重试的 503，商户用同一个幂等键重试 | "We don't bypass it. We return a retryable 503, and the merchant retries with the same idempotency key." |
+| vault 挂了怎么办？ | 不绕过。未创建支付时可返回 503；已创建则保持 PENDING，由 worker 恢复，商户用同一个 key 查询或重试 | "We don't bypass it. If the payment already exists, it stays pending and a worker resumes it. The merchant uses the same key." |
 | 为什么卡号不经过 Payment Service？ | 这样只有 vault 和 Bank Adapter 需要通过最严格的合规审计，范围越小越好 | "So only the vault and the bank adapter are in the strictest compliance scope. A smaller scope is easier and safer." |
 | BIN 是什么？ | 卡号前 6 位，表示发卡银行、卡组织、卡类型 | "The BIN is the first six digits of the card. It tells us the issuing bank and card type, so we can use it for risk checks without the full number." |
 | 为什么能显示后四位？ | 信息量小，无法还原卡号，合规允许；单独一列，展示不需要解密 | "The last four digits can't rebuild the card number, and we store them in their own column, so showing them never needs decryption." |
@@ -153,14 +153,14 @@ Part B 支付状态（正确性）：幂等键 -> 先落库 PENDING -> 风控 ->
 | **(5)** | Payment Service -> Payment DB | 新建一条支付记录 | 先**校验请求**（收集全部错误）；再**幂等**：`INSERT` 一条 `PENDING`，唯一约束 `(merchant_id, idempotency_key)`。插入成功才继续；冲突就读已有记录，返回原结果或 202 |
 | **(6)** | Payment Service -> Card Vault | `GET metadata`（内网 mTLS） | 校验 token（存在吗、属于这个商户吗、没过期吗），拿 last4、brand、bin、指纹。**没有卡号**。失败就终止，不调风控和银行 |
 | **(7)** | Payment Service -> Risk Service | 脱敏特征：bin6、last4、brand、指纹、金额、IP、设备 | 风控打分。**DECLINE -> 条件更新为 DECLINED(source=RISK)，不调银行，直接到 (13)**；ALLOW -> 继续。结果存进记录（`risk_decision`），重试不重新评分。超时 -> 默认放行并标记 UNSCORED |
-| **(8)** | Payment Service -> Bank Adapter | `payment_id`、token、金额、币种 | 请求去银行授权。`payment_id` 同时是发给银行的幂等引用 |
+| **(8)** | Payment Service -> Bank Adapter | `payment_id`、token、金额、币种 | 请求去银行授权。`payment_id` 可作为银行引用；是否同时提供幂等保证取决于银行接口 |
 | **(9)** | Bank Adapter -> Card Vault | token（内网 mTLS，仅 Bank Adapter 在白名单） | **detokenize：换回卡号**，写审计日志。第一次使用时把一次性 token 绑定到这个 `payment_id`。卡号只在 adapter 内存里，用完清除 |
 | **(10)** | Bank Adapter -> Bank | 卡号、金额、币种、引用 = `payment_id` | 按银行的格式组装请求，带超时调用银行 |
 | **(11)** | Bank -> Bank Adapter -> Payment Service | 银行的回复 | adapter 把结果翻译成 **APPROVED / DECLINED / UNKNOWN**。**超时是 UNKNOWN，不是 DECLINED** |
 | **(12)** | Payment Service -> Payment DB | 条件更新 + outbox | `UPDATE ... SET status=? WHERE payment_id=? AND status='PENDING'`，**同一个事务里写一条 outbox 事件**。UNKNOWN 则保持 PENDING |
 | **(13)** | Payment Service -> API Gateway -> Merchant Server | 响应 | Authorized / Declined 返回 200；Rejected 返回 422；PENDING 返回 202 |
 | **(14)** | Webhook Worker -> Merchant | webhook（签名、`event_id`） | **异步**：Worker 读 outbox 里未发送的事件，POST 给商户，失败退避重试。商户用 `event_id` 去重 |
-| **(15)** | Recovery Worker -> Payment DB / Bank | 扫描 PENDING；用 `payment_id` 查银行 | **异步**：扫描超过一定时间的 PENDING，用 lease 抢占，通过 Bank Adapter 用同一个 `payment_id` 向银行确认结果，条件更新状态并写 outbox，之后由 (14) 通知商户 |
+| **(15)** | Recovery Worker -> Payment DB / Bank | 扫描到期的 PENDING；按阶段恢复 | **异步**：领取到期的支付，按内部阶段恢复；银行结果未知时，向同一家银行查询，确认后条件更新状态并写 outbox，之后由 (14) 通知商户。详见 §4.6 |
 
 **按场景走一遍：**
 
@@ -305,7 +305,7 @@ public final class CardNumber {
 ### 3.8 Vault 的可用性、轮换和删除
 
 - vault 在**关键路径**：服务无状态、多副本、多可用区；数据库主从，按 `card_id` 分片；**不缓存完整卡号**（可缓存 metadata）。
-- vault 或 KMS 不可用：**不绕过**。新支付返回可重试错误（503），商户用同一个幂等键重试。
+- vault 或 KMS 不可用：**不绕过**。尚未创建支付时可返回 503；已创建支付则保持 PENDING，由 worker 从相应阶段恢复，商户用同一个幂等键重试或查询已有支付。
 - **轮换**：KEK 定期轮换，新卡用新版本，旧数据后台重新加密 DEK（`key_version` 标记进度）。
 - **删除**：商户要求删卡或卡过期，删密文并作废 token；保留合规要求的交易元数据（token、last4、金额），不含卡号。
 
@@ -346,11 +346,12 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | `status` | PENDING / AUTHORIZED / DECLINED |
 | `decline_source`, `decline_code` | BANK 或 RISK，统一的错误码 |
 | `risk_decision`, `risk_score` | ALLOW / DECLINE / UNSCORED，**保存下来，重试不重新评分** |
-| `bank_reference`, `auth_code` | `bank_reference` = `payment_id`，发给银行的幂等引用 |
-| `lease_owner`, `lease_until` | 恢复 worker 抢占用 |
+| `bank_id`, `bank_reference`, `auth_code` | 选中的银行和银行引用；引用是否保证幂等由银行决定 |
+| `processing_stage`, `next_check_at` | 内部处理阶段、下次恢复时间；对商户仍可统一显示 PENDING |
+| `lease_owner`, `lease_until` | 处理者的租约和到期时间 |
 | `created_at`, `updated_at` | |
 
-`outbox_events`：`event_id, payment_id, type, payload, delivered`，**和状态更新在同一个事务里写入**，保证通知不丢。
+`outbox_events`：例如 `event_id, payment_id, type, payload, status, attempts, next_attempt_at, lease_until`。终态更新成功时，**同一数据库事务里写入事件**，避免支付已更新但通知任务没记录；投递仍可能重复，见 §4.6。
 
 ### 4.3 状态机
 
@@ -391,21 +392,88 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | --- | --- | --- |
 | **商户 -> 我们** | 同一次付款被请求两次 | `Idempotency-Key`，唯一约束 `(merchant_id, key)`，**按商户隔离**；同 key 同请求返回原结果；同 key 不同请求（比较哈希）返回 409 |
 | **我们 -> 银行** | 超时，不知道银行有没有扣 | 先落库 PENDING，`payment_id` 作银行引用；**超时不等于失败**，状态保持 PENDING，不重新扣 |
-| **崩溃或丢结果** | 调完银行进程挂了 | 恢复 worker 扫描 PENDING，抢占后用 `payment_id` 向银行查询（或重发，由银行幂等返回原结果），确认后条件更新状态 |
+| **崩溃或丢结果** | 调完银行进程挂了 | 恢复 worker 领取到期 PENDING，按阶段恢复；银行结果未知时先查询，是否能安全重发取决于银行的明确保证 |
 
 **并发相同 key：** 靠唯一约束原子抢占，先插入成功的处理，另一个读已有记录。**不能"先查再插"**，两个请求会同时查不到然后都插入。
 
-**恢复 worker：**
-- 扫描超过一定时间的 PENDING（比如 30 秒以上）。
-- 用 lease 抢占（`UPDATE ... SET lease_owner=?, lease_until=now()+30s WHERE status='PENDING' AND lease_until < now()`），多个 worker 不会处理同一条。
-- 用 `payment_id` 向银行查询；确认后更新状态并写 outbox。
-- 太久还是 PENDING：告警，人工介入；银行没有查询接口时靠对账兜底。
+**恢复 worker：** 按内部阶段和 `next_check_at` 领取到期的 PENDING；银行结果未知时查询同一家银行，明确结果后条件更新并写 outbox。lease 可以减少并发处理，但可能过期，不能保证银行操作只执行一次。详细步骤、重试和人工处理见 §4.6。
 
-**重试路径里不需要卡号：** 记录里只有 token，恢复时 Bank Adapter 再向 vault 还原。
+**恢复路径里的卡数据：** 查询银行结果通常用原银行引用，不需要还原卡号；确实需要重新发起请求时，能否使用 token 和所需数据取决于其有效期以及银行和合规要求，不能假设一定可以自动重发。
 
 **对账兜底：** 每天用银行报告和我们的记录比对，发现"银行扣了、我们没记"的差异。
 
-### 4.6 Bank Adapter：它做什么
+### 4.6 异步恢复、通知和死信
+
+**先同步、必要时异步：** 正常情况下同步调用银行，商户可以直接拿到结果；银行慢时会占用连接或线程，所以要设置超时、限流和独立资源池。银行结果未知时返回 `202 PENDING`，后台继续确认。两种路径都要处理重试和幂等。
+
+#### A. 银行超时后怎么恢复
+
+```text
+商户 -> Payment Service -> 银行
+                   <- 超时，结果未知
+商户 <- 202 PENDING（payment_id）
+                         Recovery Worker -> 同一家银行查询
+                                      -> 状态更新 + outbox
+                                      -> Webhook Worker -> 商户
+```
+
+1. **调用前**：先落库，记录内部阶段、选中的 `bank_id` 和银行引用。初始处理者也要有租约或超时期限；即使进程崩溃、没有来得及记录超时，后台也能找到过期的未完成工作。
+2. **超时后**：保留 `PENDING`，记录银行结果未知并设置 `next_check_at`；不要当作拒绝，也不要换另一家银行重发。
+3. **扫描和领取**：例如 worker 每 5 秒查询一批 `status = PENDING`、`next_check_at <= now()` 且租约已到期或为空的记录。按下次检查时间排序，建立合适索引；不必每次扫描整张表。每批数量和间隔是示例，不是固定标准。
+4. **并发**：多个 worker 在短事务里领取记录并设置 lease，例如 PostgreSQL 用 `FOR UPDATE SKIP LOCKED`；提交事务后再调用下游。租约过期可接手，但旧 worker 可能仍在运行，因此 lease **不能**保证银行只处理一次。
+5. **按阶段恢复**：尚未完成校验或风控的，恢复对应步骤；银行结果未知的，使用原银行和原引用查询。不能把所有 PENDING 都当成已调过银行，也不能跳过风控。
+6. **查询结果**：银行明确同意或拒绝时，条件更新 PENDING；只有更新成功，才在同一事务写终态事件。若仍未知，设置下一次检查时间，例如 30 秒、1 分钟、2 分钟，配合退避和抖动；超过处理时限就告警、对账或人工介入，支付不能因此自动变成 DECLINED。
+
+例如 PostgreSQL 的领取事务可以先选择以下记录，然后在**同一事务**设置 `lease_owner` 和 `lease_until`，提交后再处理：
+
+```sql
+SELECT payment_id
+FROM payments
+WHERE status = 'PENDING'
+  AND next_check_at <= NOW()
+  AND (lease_until IS NULL OR lease_until <= NOW())
+ORDER BY next_check_at, payment_id
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
+```
+
+**银行能力是前提：** 普通 reference 不一定是幂等键。只有银行明确支持同一操作的幂等重试、且在其有效范围内，才按约定用相同标识重发。查询“暂时查不到”也不一定证明银行没处理，可能有延迟；如果不能可靠确认，就保持未知，靠对账和人工处理。条件更新只保护我们自己的状态，不会阻止银行重复扣款。
+
+#### B. 为什么有同步响应还要 webhook？
+
+本设计假设：**每次进入终态都发 webhook**，即使同步请求已经返回结果。这样可以覆盖 HTTP 响应丢失，也让商户统一处理同步和异步的最终结果；代价是商户可能同时收到同步响应和 webhook，要能处理重复通知。是否发送每个终态是 API 契约选择，不是必须。
+
+支付状态更新和 outbox 事件在**同一个数据库事务**提交：只有条件更新成功才创建事件。Webhook Worker 领取到期事件，发送成功后标记已发送；失败则设置下次重试时间，使用退避、抖动和次数或时限上限。
+
+如果商户已收到 webhook，但 worker 在标记成功前崩溃，事件会再次发送。因此这是**至少一次投递**，不是恰好一次：商户按 `event_id` 持久化去重，也可用 GET 查询支付状态。事件不包含卡号、CVV 或其他不必要的敏感数据。
+
+#### C. Dead Letter Queue（DLQ，死信）
+
+Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAILED` 并记录原因、次数、时间，告警并提供排查及受控重放。简单方案可以直接用 outbox 表里的失败状态，不需要 Kafka；死信不是成功，也不能静默丢弃。修复后重放仍使用原 `event_id`，让商户去重。
+
+如果是**银行结果未知**的恢复任务超过时限，转入人工处理或对账队列，但支付仍保持未知/处理中，不因为任务进了死信就标记为拒绝。
+
+#### D. 什么时候加 Kafka？
+
+只有 webhook 时，worker 直接读 outbox 表即可。如果风控、报表等**多个独立组件**都要消费支付事件，或者吞吐和解耦需求增加，可以考虑：
+
+```text
+状态更新 + outbox（同一事务）
+    -> relay 发布到 Kafka
+        -> webhook consumer -> 商户
+        -> risk consumer
+        -> reporting consumer
+```
+
+- Outbox relay 在 Kafka 确认接收后才标记已发布；若确认后、标记前崩溃，可能重复发布。
+- 各 consumer 独立消费，按 `event_id` 等持久化去重；一个 consumer 的失败不应让其他 consumer 丢事件。不同支付事件可能乱序，消费者要结合状态版本或查询权威状态处理。
+- 每个 consumer 可有自己的重试和 DLQ；将失败消息**可靠写入 DLQ 后**才确认原消息，避免转移时丢失。排查、告警、权限控制和受控重放仍然需要。
+- Kafka 带来吞吐、解耦和独立消费的好处，也增加部署、监控、消息重复和顺序处理的复杂度；**不是因为有异步就必须用 Kafka**。
+
+**口语版：**
+> "I call the bank synchronously first. If the result is unknown, I return pending and a worker checks the same bank later. When the payment reaches a final state, I save an outbox event in the same transaction. A worker sends the webhook and retries failures. If several services need the event, I can publish it to Kafka. Messages that keep failing go to a dead letter queue for investigation and replay."
+
+### 4.7 Bank Adapter：它做什么
 
 **Payment Service 只说"对这个 token 扣多少钱"，Bank Adapter 负责变成银行能懂的请求，发出去，把回复翻译回来。**
 
@@ -415,13 +483,13 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | 规则 | 原因 |
 | --- | --- |
 | Adapter 无状态，不写支付状态 | 状态只由 Payment Service 条件更新，避免两处写 |
-| 发银行时带 `payment_id` 作幂等引用 | 重试或恢复时银行能识别同一笔 |
+| 发银行时带 `payment_id` 作引用 | 方便查询和对账；只有银行明确支持时才可作为幂等键 |
 | 超时、连接断开返回 **UNKNOWN，不是 FAILED** | 不知道银行有没有扣 |
 | 银行明确拒绝映射成统一的 decline code | 商户只看到一套错误码 |
 | 每家银行单独的超时、连接池、熔断、限流 | 一家慢，不拖垮其他银行 |
 | 卡号只放局部变量，用完清零，不写日志、不缓存 | 缩小泄露面 |
 
-> [TODO] 真实银行的协议（ISO 8583、HTTP API）和是否支持幂等引用，要以实际银行为准。面试时说 "depends on the bank; if it has no idempotency support, I'd query by our reference before any retry"。
+> [TODO] 真实银行协议、查询一致性和幂等能力以实际银行为准。查询不到不一定意味着可以安全重发；不能确认时保持未知，走对账和人工处理。
 
 ## 5. Risk Service 集成（之前没特别练的部分）
 
@@ -430,7 +498,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 **位置：在落库 PENDING 之后，调银行之前。**
 
 ```text
- 校验 -> 幂等 -> vault metadata -> 落库 PENDING -> 【风控】 -> 调银行
+ 校验 -> 幂等 + 落库 PENDING -> vault metadata -> 【风控】 -> 调银行
 ```
 
 为什么：
@@ -477,7 +545,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 - **同步调用，短超时**（百毫秒级），因为在支付关键路径上。
 - 风控服务要**幂等**：用 `payment_id` 作引用，同一支付重复评分得到相同结果或明确返回已有结果。
 - 对风控服务加**熔断和独立连接池**（和银行一样，别让它拖垮 Payment Service）。
-- **反馈闭环（异步）**：支付最终结果（AUTHORIZED、DECLINED、后续 chargeback）通过事件流（outbox -> Kafka）发给风控，供模型学习和规则更新。这条是异步的，不在关键路径。
+- **反馈闭环（异步）**：支付最终结果（AUTHORIZED、DECLINED、后续 chargeback）通过 outbox 事件发给风控，供模型学习和规则更新；多个组件需要时可引入 Kafka。这条不在关键路径。
 - **vault 的 tokenize 接口也要风控**：攻击者用大量卡号去试（card testing）。对 tokenize 按 IP、商户限流，指纹的失败率异常时拦截。
 
 ### 5.6 风控与"状态正确"的关系
@@ -487,7 +555,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | 风控结果会影响重试吗？ | 会，所以保存并复用，重试不重新评分 |
 | 风控拒绝后商户重试同一个 key？ | 返回原来的 Declined(RISK)，不再调风控或银行 |
 | 风控通过但银行超时？ | 保持 PENDING，恢复 worker 确认；风控决定已保存，不重评 |
-| 崩溃发生在风控之后、调银行之前？ | 记录是 PENDING 且已有 `risk_decision=ALLOW`，恢复 worker 直接去调银行（用 `payment_id` 查询确认银行还没处理） |
+| 崩溃发生在风控之后、调银行之前？ | 根据已保存的内部阶段继续；如果无法证明请求未到银行，就按未知结果处理，查询或对账，不能仅凭查不到就重发 |
 
 ## 6. 横切：认证、授权、扩展性、可观测、测试
 
@@ -506,7 +574,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | Payment DB | 索引和短事务 -> 读写分离（写后读走主库）-> **按 transaction id 分片**（分片号在 id 里；创建时按 `hash(merchant_id, key)` 路由，保证同 key 重试落同一分片）；按商户的报表走 CDC 同步的读库 |
 | Vault | 无状态多副本，数据库按 `card_id` 分片，不缓存卡号 |
 | 银行、风控（外部或慢） | 超时、**每个下游单独连接池（舱壁）**、熔断、退避重试、按商户限流 |
-| 非关键路径 | webhook、对账、风控反馈走 outbox 加队列，和主流程解耦 |
+| 非关键路径 | webhook 先由 worker 读取 outbox；多个组件需要事件时可加 Kafka，和主流程解耦 |
 
 详见 `payment-endpoint-validation.md` §12 和 `payment-processor-design-prep.md` §6。
 
@@ -524,7 +592,8 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | 幂等 | 同 key 重复请求银行只被调一次；同 key 不同请求体返回 409；并发相同 key 只有一个处理 |
 | 风控 | 拒绝时不调银行；超时放行并标记 UNSCORED；重试不重新评分 |
 | 银行 | 同意、拒绝、超时保持 PENDING（不是 Declined） |
-| 恢复 | 模拟崩溃在银行调用后，恢复 worker 更新状态；两个 worker 不重复处理 |
+| 恢复 | 模拟银行调用前后崩溃、lease 过期和查询仍未知；验证不跳过风控，且不能仅靠 lease 假设银行不会重复处理 |
+| 通知 | 状态和 outbox 原子提交；发送成功后崩溃会重投，消费方去重；持续失败告警并可重放 |
 | 安全 | 响应和日志里没有完整卡号；商户 A 读不到商户 B 的支付 |
 
 ## 7. 失败场景总表
@@ -533,7 +602,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | --- | --- |
 | 商户重复请求 | 幂等键，返回原结果 |
 | 两个相同 key 并发 | 唯一约束抢占，另一个读已有记录 |
-| vault 不可用 | 返回 503，可重试；不绕过 |
+| vault 不可用 | 不绕过；未创建支付可返回 503，已创建支付保持 PENDING 并从相应阶段恢复 |
 | 风控超时 | fail open + 本地规则 + UNSCORED + 告警；高风险商户 fail closed |
 | 银行超时 | 保持 PENDING，不是 Declined；恢复 worker 确认 |
 | 调完银行进程崩溃 | PENDING 记录 + 恢复 worker + 银行引用查询；对账兜底 |
@@ -541,7 +610,7 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | Bank Adapter 被入侵 | 白名单、限速、审计、吊销身份 |
 | token 被商户 B 盗用 | `merchant_id` 不一致就拒绝；一次性 token 绑定 payment |
 | 日志漏出卡号 | Luhn 扫描告警，清理日志 |
-| 客户端 webhook 失败 | outbox 重试、签名、`event_id` 去重 |
+| 客户端 webhook 失败 | outbox 退避重试；达到上限后标记死信并告警；签名、`event_id` 去重 |
 
 ## 8. 5 分钟英文口述稿
 
@@ -598,10 +667,10 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 > "We put a unique constraint on the merchant id and the idempotency key. When two identical requests come together, only one insert wins. The other one gets the saved response, or 202 if the first one is still in progress. We don't check first and then insert, because both requests may find nothing and both insert. If the same key comes with a different request body, we return 409. The key is per merchant, so two merchants can use the same key."
 
 **Q4. 恢复 worker 和原请求同时处理同一笔，怎么办？**
-> "It can happen, but it's safe. Both call the bank with the same payment id, so the bank charges only once and returns the same result. Then both update the status with a conditional update: only if the status is still PENDING. The first one wins. The second one updates zero rows, so it drops its result. The worker also uses a lease, so two workers don't process the same row. If a worker crashes, the lease expires and another worker takes over."
+> "A lease helps workers avoid doing the same work, but it can expire while the first worker is still running. A conditional update stops them from both changing our payment state, but it doesn't stop duplicate calls to the bank. We can safely retry with the same reference only if the bank guarantees idempotency. Otherwise, we query the bank or keep the result unknown for reconciliation."
 
 **Q5. Vault 变慢了（p99 从 20ms 到 3 秒），怎么办？**
-> "Do you want me to focus on how the callers react, or on fixing the vault itself? Let me start with the callers. I'd set a short timeout, use a separate connection pool for the vault, and add a circuit breaker. We never bypass the vault. We return 503 for new payments, and the merchant retries with the same idempotency key. For in-flight payments, they stay PENDING and the recovery worker retries. But this doesn't really solve the problem, so we should fix the vault bottleneck. If there are not enough instances, we add more, because the vault is stateless. The bottleneck could also be the database, so I'd use read replicas for the read traffic. KMS could also be the bottleneck, so we cache data keys in memory with a short TTL."
+> "I'd set a short timeout, use a separate connection pool for the vault, and add a circuit breaker. We never bypass the vault. If we already created the payment, it stays PENDING and the recovery worker resumes the vault step. A retry with the same key returns the existing payment, not a new one. Then I'd find the bottleneck: the vault instances, the database, or KMS."
 
 **Q6. 风控服务挂了或很慢，怎么办？**
 > "If the risk service is down or very slow, I fail open with local rules, mark the payment UNSCORED, and alert. We fail open because a risk outage should not stop all payments, and the bank has its own checks. The local rules are simple, like amount limits, a blocklist, and rate limits per merchant and card. But for high-risk merchants, we fail closed instead. The risk decision is saved on the payment, so a retry doesn't score again. The trade-off is that some fraud may slip through during the outage."
