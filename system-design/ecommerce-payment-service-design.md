@@ -1,240 +1,205 @@
 # System Design：电商 Payment Service（商户侧）
 
-**练习题：** “Design a payment service for an e-commerce website.”
+**题目：** 用户在 shopping cart 点击 Pay，我们如何处理支付？
 
-**这次确认的范围：** 一个电商调用外部 PSP；支持结账支付、订单状态同步和退款。不是多卖家 marketplace，不设计卖家分账，也不自建 PSP、银行路由或 card vault。以下数字和 API 是面试假设，不是实际系统或某家 PSP 的真实接口。
+**范围：** 一个电商的 XO（Checkout Orchestration）服务发起支付，Payment Service 调用外部 PSP；假设 PSP 支持立即 capture。重点是防重复扣款、支付状态、同步和异步恢复、failover、ledger 和对账。退款、分账和自建 card vault 先不展开。
 
-## 1. 先区分：商户侧和 PSP 侧
+**目标：** 同一个订单最多成功扣款一次；明确失败后可以创建新的支付尝试。网络请求和消息可能重复或丢失，所以我们追求的是 **exactly-once effect（一次扣款的效果）**，不是假装网络一定只投递一次。
 
-```text
-顾客 -> 电商 Order / Payment Service -> 外部 PSP -> 银行 / 卡组织
-                本次设计范围                 外部依赖
-```
+> **重要前提：** 我们的数据库只能控制本地状态。防止 PSP 重复扣款还依赖 PSP 的幂等保证或可靠查单；如果结果无法确认，就保持 UNKNOWN，而不是承诺一定能自动完成。
 
-| 问题 | 电商 Payment Service | PSP / Gateway |
+## 1. Clarify：先问清楚
+
+| 问题 | 简单英语 | 练习假设 |
 | --- | --- | --- |
-| 调用方 | 自己的订单系统、前端、客服 | 多个商户 |
-| 支付请求发给谁 | 外部 PSP | 收单行 / 其他处理方 |
-| 重点 | 订单与支付同步、重复请求、接 webhook、退款和对账 | 商户接入、卡数据保护、银行适配和路由 |
-| 银行响应格式 | 由 PSP 处理；我们适配 PSP API 和错误 | PSP 适配不同银行的协议和错误 |
+| 我们是哪一侧？ | "Are we building the merchant's payment service using a PSP?" | 单个电商，调用外部 PSP |
+| 什么时候算付款成功？ | "Do we capture immediately, or capture later?" | 立即 capture；确认 captured 才算成功 |
+| PSP 支持什么？ | "Does the PSP support idempotency, webhooks and status lookup?" | 要确认具体能力、引用格式和有效期 |
+| 遇到未知结果怎么办？ | "If we cannot confirm the result, can the payment stay pending?" | 可以，后续查单、对账或人工处理 |
 
-**一条主线：** 订单确认金额 -> 用户付款 -> 创建支付尝试 -> 调 PSP -> 同步结果或等待 -> 接 webhook -> 更新订单 -> 退款 / 对账。
+> "I'll design the merchant's payment service. Each order should be charged at most once. I'll focus on retries, payment state and recovery. I'll assume immediate capture for now."
 
-## 2. Clarify：先确认什么？
-
-| 问题 | 简单英语 | 本设计假设 |
-| --- | --- | --- |
-| 我们是哪一侧？ | "Are we designing the merchant's payment service, using an external PSP?" | 单个电商 |
-| 支付和退款范围？ | "Do we need refunds? Can customers pay again after a decline?" | 支持部分退款；明确失败后可重新支付 |
-| 什么时候算付款成功？ | "Do we capture immediately, or authorize now and capture later?" | 假设 PSP 支持立即 capture；只有确认 captured 才把订单标记为 PAID |
-| 流量和延迟？ | "What are the average and peak traffic? Should checkout return the result immediately?" | 数字由面试官给；正常优先同步返回，未知时异步 |
-| PSP 和卡数据？ | "Does the PSP provide hosted fields, webhooks, idempotency and a status API?" | hosted fields 和 webhook 可用；幂等、查单能力与有效期需确认 |
-
-**范围外：** 多卖家分账、自建 vault、自己对接银行、完整清结算。3DS、库存预留和订单取消只讲与支付的接口；如面试官要求，可以展开。`AUTHORIZED` 不等于 `CAPTURED`；如果业务要求先授权后发货时 capture，需要单独设计对应操作。
-
-> "I'll design the merchant's payment service for one e-commerce business. It calls an external PSP. I'll cover checkout, order updates and refunds. I'll assume immediate capture for now. Does that match what you had in mind?"
-
-## 3. 一边画图，一边讲架构
-
-**怎么画：** 先画用户、Order Service、Payment Service 和 PSP；再画各自的数据库；最后加 webhook、outbox 和后台恢复。Kafka 不是第一版的必选项。
+## 2. 简化架构图
 
 ```mermaid
 flowchart LR
-    Customer["Customer / Browser"]
+    User["Customer<br/>Click Pay"]
+    XO["XO Service<br/>Checkout Orchestration"]
+    OrderDB[("Order DB<br/>Orders + Dispatch Task")]
+    Service["Payment Service"]
+    DB[("Payment DB<br/>Payments + Ledger + Outbox")]
+    PSP["External PSP"]
+    Worker["Recovery Worker"]
 
-    subgraph Merchant["E-commerce"]
-        API["E-commerce API"]
-        Order["Order Service"]
-        OrderDB[("Order DB<br/>Orders + Outbox")]
-        Payment["Payment Service"]
-        PaymentDB[("Payment DB<br/>Payments, Attempts, Refunds<br/>Inbox + Outbox")]
-        Recovery["Recovery Worker"]
-        Relay["Outbox Relay"]
-        Fulfillment["Fulfillment"]
-    end
-
-    subgraph Provider["External PSP"]
-        Hosted["Hosted Fields"]
-        PSP["PSP API / Webhooks"]
-    end
-
-    Customer -->|"Card details"| Hosted
-    Hosted -->|"Payment token"| Customer
-    Customer -->|"Checkout + token"| API
-    API -->|"Order"| Order
-    API -->|"Payment"| Payment
-    Payment -->|"Verify order + amount"| Order
-    Order -->|"Read / write"| OrderDB
-    Payment -->|"Read / write"| PaymentDB
-    Payment -->|"Payment / refund"| PSP
-    PSP -->|"Signed webhook"| Payment
-    Recovery -->|"Scan pending"| PaymentDB
-    Recovery -->|"Check status"| PSP
-    PaymentDB -->|"Outbox event"| Relay
-    Relay -->|"Payment / refund result"| Order
-    OrderDB -->|"Fulfillment outbox event"| Fulfillment
+    User -->|"Pay"| XO
+    XO -->|"Initiate payment"| Service
+    Service -->|"Capture"| PSP
+    PSP -->|"Result / webhook"| Service
+    XO -->|"Order"| OrderDB
+    Service -->|"Payment + ledger"| DB
+    DB -->|"Outbox event"| XO
+    Worker -->|"Scan pending"| DB
+    Worker -->|"Recover / check PSP"| Service
 ```
 
-- **Order Service**：创建订单，提供可信的金额、币种和订单状态；接收支付结果后更新订单。
-- **Payment Service**：管理支付尝试、退款、PSP 适配和 webhook；不信任浏览器传来的价格。
-- **PSP**：处理卡数据、与下游银行交互，并按其 API 返回结果或发 webhook。
-- **各自的 DB**：服务可以有各自事务，不能假设跨两个 DB 和 PSP 是一个事务。通过 outbox、去重和恢复推进。
+**读图：** XO 创建订单并发起支付；Payment Service 先写自己的数据库，再调用 PSP。PSP 超时后，Recovery Worker 通过 Payment Service 查询 PSP；确认结果后，支付状态、ledger 和 outbox 在同一个本地事务里更新。XO 接收结果，幂等更新自己的订单。同步响应沿请求路径返回，图中不再画返回箭头。
 
-图是逻辑关系，不表示所有箭头都同步发生。顾客通过 PSP 的 hosted fields 输入卡资料，电商服务收到 token，不保存 PAN 或 CVV；仍需按实际集成和数据流评估 PCI 范围。
+**职责：** 本例把 Order Service 的简化职责放在 XO 中：XO 管订单和结账编排；Payment Service 管支付尝试、PSP 和 ledger。真实系统也可以把 Order Service 单独拆出来。图里不画 Kafka：简单方案可以由 worker 直接读数据库的 outbox；以后多个组件需要事件时再考虑队列。
 
-> "The customer enters card details in the PSP's hosted fields, so our payment service receives a token, not the card number. The order service owns the order and amount. The payment service calls the PSP and keeps track of payment attempts and refunds. We use events to update the order after a payment result."
+## 3. 简化模型：一笔订单和它的支付尝试
 
-## 4. API、数据和状态
+XO 和 Payment Service 各有自己的数据库，**不是一个跨服务事务**。一笔订单可以有多次**明确失败后**的新支付尝试；每次尝试保存一条记录，不能把未知的旧尝试覆盖掉。
 
-以下是**我们自己的示例 API**，不是 PSP 的真实接口：
-
-```text
-POST /orders/{order_id}/payments        Idempotency-Key: <key>
-{ "payment_token": "tok_..." }
-GET  /orders/{order_id}/payments/{payment_id}
-POST /orders/{order_id}/refunds         Idempotency-Key: <refund-key>
-{ "amount": 300 }
-POST /webhooks/psp                      PSP 调用；验签后持久化事件
-```
-
-`amount` 和 `currency` 从 Order Service 的可信订单快照获取，而不是由浏览器决定；金额用最小货币单位的整数加币种。客户查询支付时检查订单归属；退款接口只授权给允许退款的角色或内部服务。
-
-| 数据 | 主要字段 | 为什么 |
+| 数据 | 关键内容 | 作用 |
 | --- | --- | --- |
-| `orders`（Order DB） | `order_id`, `customer_id`, `amount`, `currency`, `status`, `version` | 订单和价格由订单系统负责 |
-| `payments`（Payment DB） | `payment_id`, `order_id`, `amount`, `currency`, `status`, `captured_amount`, `refunded_amount`, `refund_pending_amount` | 保存当前支付结果和退款额度 |
-| `payment_attempts` | `attempt_id`, `payment_id`, `client_key`, `request_hash`, `psp_key`, `psp_reference`, `status` | 一个订单可在明确失败后有多次尝试；每次尝试有自己的 PSP 幂等标识 |
-| `refunds` | `refund_id`, `payment_id`, `amount`, `key`, `psp_key`, `status` | 退款独立幂等和恢复 |
-| `webhook_inbox` / `outbox` | PSP 事件 ID、原始事件或所需安全字段、处理状态 / 内部事件 ID、投递状态 | 可靠接收 PSP 通知、可靠通知订单系统；事件中不放不必要的敏感数据 |
+| `orders`（XO） | `order_id`, `checkout_id`, `customer_id`, `amount`, `currency`, `status`, `current_attempt_key` | 记录订单金额、状态和当前支付尝试 |
+| `payments` | `payment_id`, `order_id`, `status`, `amount`, `currency` | 一条记录代表一次支付尝试 |
+| `payments` | `client_key`, `request_hash`, `psp_key`, `psp_id`, `processing_stage`, `next_check_at` | 防重、查单、按阶段恢复 |
+| `ledger` | `journal_id`, `payment_id`, 平衡的借贷分录 | 记录已确认的资金变化；一个成功 capture 只记一次 |
+| `outbox` | `event_id`, `order_id`, `client_key`, `payment_id`, `type`, 投递状态 | 可靠通知 XO，并关联当前支付尝试 |
 
-**简化状态：**
+- `checkout_id` 在结账开始时稳定生成；XO 用唯一约束防止同一 checkout 因双击创建两个订单。刷新或重试要复用这个 checkout；不能在旧 checkout 结果未知时自动创建新的 checkout。
+- Payment Service 对 `(order_id, client_key)` 建唯一约束，保存请求指纹；同 key、不同请求返回冲突。`client_key` 是 XO 为一次支付尝试保存的请求 key。
+- Payment Service 再对 `order_id` 建数据库约束，保证同一订单**最多一个仍可能成功的尝试**，且已有成功扣款时不能再创建尝试。例如 PostgreSQL 可对 `PENDING / UNKNOWN / SUCCEEDED` 建按 `order_id` 的部分唯一索引。不能只靠前端按钮禁用。
+- `psp_key` 在调用 PSP **之前**生成并保存；同一次尝试的安全重试使用同一个 key，是否安全取决于 PSP 的约定和有效期。
+- XO 从可信购物车计算并冻结金额；Payment Service 验证 XO 身份及可信订单快照，不信任浏览器传入的价格。金额使用最小货币单位的整数加币种；调用前检查用户对订单的权限。
 
-```text
-支付尝试：PROCESSING -> CAPTURED
-                    -> DECLINED（明确失败，可创建新尝试）
-                    -> UNKNOWN（保持等待，不新建尝试）
+**订单状态只需先记三个：** `CREATED -> PAYMENT_PENDING -> PAID`。明确支付失败时 XO 可以记录 `PAYMENT_FAILED`，用户主动重试后创建新的支付尝试；支付 UNKNOWN 时订单保持 `PAYMENT_PENDING`。
 
-订单：    AWAITING_PAYMENT -> PAID -> FULFILLING
-                           -> CANCEL_REQUESTED / CANCELLED（按下方规则）
+## 4. 状态机：先看一条支付尝试
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: save before PSP call
+    PENDING --> SUCCEEDED: capture confirmed
+    PENDING --> DECLINED: definite no capture
+    PENDING --> UNKNOWN: timeout
+    UNKNOWN --> SUCCEEDED: capture confirmed
+    UNKNOWN --> DECLINED: definite no capture
+    SUCCEEDED --> [*]
+    DECLINED --> [*]
 ```
 
-如果 PSP 要求 3DS，可增加 `REQUIRES_ACTION`，把 PSP 需要的安全交互信息返回给前端；用户完成验证后仍以 PSP 最终结果为准。退款有独立状态，不把订单的 PAID 直接当作退款成功。
-
-## 5. 正常结账：从用户点击到订单付款
-
-1. **创建订单**：Order Service 根据商品、优惠、税和配送费计算并保存金额；按业务规则冻结本次支付使用的金额和币种。顾客在 PSP hosted fields 输入卡资料，得到 token。
-2. **创建支付尝试**：Payment Service 验证顾客与订单归属、订单可支付状态和服务端金额。在短事务中保存支付尝试和稳定的 PSP 幂等标识，再调用 PSP；不在数据库事务里等待网络。
-3. **调用 PSP**：带 PSP 支持的幂等键，并携带我们自己的 `attempt_id` 作为商户引用或 metadata，方便 webhook 早到时关联。假设 PSP 支持立即 capture；具体字段和保证要按 PSP API 确认。
-4. **明确结果**：确认 captured 后，在 Payment DB 事务内更新支付并写 `PaymentCaptured` outbox 事件。明确 declined 则记录失败；只有确定这次没有成功，才允许顾客换卡、新建尝试。
-5. **更新订单**：relay 将内部事件交给 Order Service；订单服务去重、条件更新订单，在自己的数据库事务里保存结果和后续 fulfillment 事件。只有符合订单状态和金额规则时才变为 PAID 并触发履约。
-6. **响应顾客**：同步有明确结果就返回；PSP 结果未知时返回 `202` 和 payment ID，页面显示处理中，通过 GET 查询或等待后端通知，不能告诉顾客“付款失败”。
-
-> "The order service creates the order and owns the amount. We save a payment attempt before calling the PSP. If the PSP confirms capture, we save the result and an outbox event. The order service handles the event and marks the order paid. If the result is unknown, we show pending and check it later."
-
-## 6. Deep dive：重复点击、超时和 webhook
-
-**A. 双击或刷新怎么防重复扣款？**
-
-- 客户请求带 `Idempotency-Key`；在约定的作用范围内用数据库唯一约束和规范化请求指纹，同 key 同请求返回已有结果或处理中；同 key 不同请求返回冲突。
-- **只有 key 不够**：用户可能每次刷新生成新 key。还要在数据库事务中保证**同一订单最多一个仍可能成功的支付尝试**；已经 captured 的订单不能再发起新的支付。可以对 `payments.order_id` 设唯一约束，在该 payment 行上用锁或条件更新检查已付款状态并领取 active attempt。并发不同 key 时，后来的请求返回已有尝试或冲突，不再调用 PSP。
-- PSP 调用用持久化的同一个 `psp_key`；本地幂等只能防我们重复创建，是否防 PSP 重复处理取决于 PSP 对该键的范围和有效期。超时后不能换新键盲目再扣。
-
-> "The idempotency key handles retries of the same request. But the customer may send a new key after a refresh. So I also allow only one active payment attempt for the order. I use the same PSP key for safe retries, if the PSP supports it."
-
-**B. PSP 超时怎么办？**
-
-- PSP 可能已经处理；尝试保持 UNKNOWN，对顾客返回 `202` 和 payment ID。不要创建新的支付尝试，也不要换另一家 PSP 重发。
-- Worker 按下次检查时间分批领取未完成尝试，用保存的 PSP 引用查单；如果 webhook 已给出明确结果，条件更新防止重复完成。同步请求、worker 和 webhook 都可能并发，完成状态和内部事件需要在短事务中一起处理。
-- 例如每 5 秒扫描一批 `next_check_at` 已到且 lease 已到期的记录，领取后在事务外查询；仍未知就退避并设置下次检查时间。时间只是示例，lease 可能过期，不能靠它保证 PSP 不会重复处理。
-- PSP 只有在**明确保证幂等**且仍在其有效期内，才可按其规则用同一个键重试；查询暂时“找不到”不一定证明没处理。如果无法确认，就继续等待、对账或人工介入。超时和处理任务进死信不等于支付失败。
-
-**C. Webhook 重复、先到或乱序怎么办？**
-
-1. 在验证签名之前不信任事件；按 PSP 协议用**原始请求体**验签、验证时间戳和账户信息。
-2. 在 Payment DB 持久化 inbox 事件并以 `(psp_account, event_id)` 去重；**持久化成功后才返回 2xx**。持久化失败则返回非 2xx，让 PSP 按其策略重试。
-3. Worker 异步处理 inbox。PSP 的 webhook 可能在同步响应之前到达：使用预先写入 PSP 的商户引用 `attempt_id` 关联，不能只依赖同步响应里才拿到的 PSP ID。暂时无法匹配的事件保留并告警、重试，不能直接丢弃。
-4. 按操作类型和允许的状态转换条件更新，同一事务记录处理结果并按需写 outbox。重复事件不能再次发货或重复累计退款。事件可能乱序；如果无法判断哪个结果较新，就查 PSP 权威状态或等待对账，不要只按事件到达时间覆盖。
-5. 商户侧的 Payment DB 是我们对订单服务暴露的支付状态；**PSP 的交易状态是外部资金结果的依据**。两者不一致时，通过查单和对账解决；不能因收到单个通知就假设所有系统都已一致。
-
-> "I verify the webhook signature and save the event before returning 2xx. Then a worker processes it. I deduplicate by event id and check the allowed state transition. A webhook can arrive before the API response, so I send our attempt id to the PSP and use it to find the payment."
-
-## 7. Deep dive：订单取消、库存和退款
-
-**订单取消和支付成功同时到：**
-
-- Order Service 用版本或条件更新处理 `AWAITING_PAYMENT` 与取消的竞争；事件可能重复，处理必须幂等。不能靠“先收到哪个消息”假装另一个结果不存在。
-- PSP 结果仍未知时，可记录 `CANCEL_REQUESTED` 并向顾客说明处理中；是否继续保留库存由订单业务和库存超时策略决定。
-- 如果订单已取消或库存已释放，随后才确认 capture：**不能发货、也不能丢掉这笔付款**。按业务发起幂等退款或转人工处理，直到资金和订单一致；保留记录并告警。退款结果未知时继续恢复，不假装已经退钱。
-
-**并发部分退款：**
-
-1. 检查退款权限、币种、订单和 payment；每个退款有独立幂等键及 PSP 操作标识。
-2. 在 Payment DB 的短事务中，检查并**预留退款金额**，同时创建 PENDING refund：
-   `refunded_amount + refund_pending_amount + requested_amount <= captured_amount`。用行锁或条件更新保证不同退款并发时不会超额。
-3. 提交后调用 PSP；明确成功时在事务内把预留转成已退款并写内部事件，明确拒绝时释放预留。超时保持预留，worker 查询；不能因为超时立刻释放再退一次。
-4. Order Service 幂等处理退款事件，更新订单显示；PSP 退款回调也需要签名验证、去重及乱序处理。
-
-> "For a refund, I first reserve the amount and create a pending refund in one transaction. Then I call the PSP outside the transaction. If it succeeds, I update the refunded amount. If it times out, I keep the amount reserved and check the PSP later. This stops two partial refunds from exceeding the captured amount."
-
-## 8. 可靠性、安全和扩容
-
-| 主题 | 本设计 | 取舍 |
+| 状态 | 含义 | 可以新建尝试吗？ |
 | --- | --- | --- |
-| 同步 + 异步 | 正常支付同步返回；超时显示处理中，worker 和 webhook 恢复 | 正常体验好，但 PSP 慢时占用连接或线程；需要超时和隔离 |
-| PSP 保护 | 超时、有限重试、退避、独立连接池、熔断；仅在确认安全时重试 | 减少故障扩散，但熔断时部分请求需等待或失败 |
-| Outbox / Inbox | 本地事务分别保存业务状态和待发事件 / 已接收事件，消费者持久化去重 | 避免数据库和消息的双写缺口；会有重复和处理延迟 |
-| 对账 | 定期比较 PSP 交易/退款记录与本地记录，核对引用、金额、币种和状态；不匹配告警并调查 | 发现遗漏或长期未知，但不是即时解决，也不能保证 PSP 一定提供及时数据 |
-| 安全 | TLS；PSP 密钥放 secret manager；验签、权限校验；不记录 PAN/CVV/token 等敏感内容 | hosted fields 可缩小卡数据接触范围，但不等于无需 PCI 评估 |
-| 扩容 | Payment Service 无状态；索引、短事务、worker 批量处理；必要时才考虑队列和分片 | 异步系统更复杂；读模型可能滞后，不作为资金决策的唯一依据 |
+| `PENDING` | 已落库，正在处理 | 不可以 |
+| `UNKNOWN` | PSP 可能已处理，结果未确认 | 不可以；继续查单或对账 |
+| `SUCCEEDED` | PSP 确认 capture 成功 | 不可以，同一订单已付款 |
+| `DECLINED` | PSP 明确确认这次没有成功扣款 | 可以，用新尝试和新 PSP key |
 
-重点指标：PSP 成功率和延迟、最老 UNKNOWN 支付、webhook 验签/处理失败、outbox 积压、退款 pending 时长、对账差异。长期未解决的支付和退款需要告警及人工处理。
+这里的 `SUCCEEDED` 是**capture 成功**，不是资金已经完成 settlement。UNKNOWN 长时间无法解决时，加人工处理标记并告警；不能仅因为达到重试上限就改成 DECLINED。
 
-## 9. 1–2 分钟英文口述：把整个设计串起来
+## 5. 用户点击 Pay：正常和超时
 
-> "First, I'll confirm the scope. We are building a payment service for one e-commerce business, and we use an external PSP. I'll cover checkout, order updates and refunds. I'll assume the PSP captures the payment immediately."
+**正常流程：**
+
+1. 客户在 shopping cart 点击 Pay，**请求先到 XO**。XO 创建或复用订单，保存 `PAYMENT_PENDING` 和本次 `client_key`；同一 checkout 的双击复用同一订单。
+2. XO 调用 Payment Service，例如 `POST /payments`，传入 `order_id`、支付 token 和稳定的 `Idempotency-Key`。Payment Service 验证 XO 和订单快照，在短事务中防重，保存 `PENDING` 和 `psp_key`，然后提交。
+3. Payment Service 在事务外同步调用 PSP；不在等待网络时持有数据库锁。
+4. PSP 确认 capture：Payment Service 在一个本地事务中将支付改为 `SUCCEEDED`、写入 ledger 和 outbox，然后向 XO 返回结果。
+5. XO 根据同步响应或 outbox 事件，检查 `order_id` 和当前 `client_key`，幂等地标记订单 PAID；重复或旧尝试的事件不能覆盖当前状态。支付结果已确认，但异步通知时订单展示可能短暂滞后。
+
+如果 PSP 明确拒绝，Payment Service 在同一个事务里保存 `DECLINED` 和 outbox 事件，不写成功的 ledger；XO 收到后将对应尝试标为失败。
+
+XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务中同时保存订单状态和待派发任务，恢复时用**相同 `client_key`** 重试 Payment Service。支付 token 是否允许安全短期保存、是否仍有效取决于 PSP；如果不可恢复，需要先确认旧请求未造成支付，再让用户重新输入，不能假设一定能自动继续。
+
+**如果 PSP 超时：**
+
+1. PSP 可能已经扣款，所以 Payment Service 将状态设为 `UNKNOWN`，通过 XO 返回 `202` 和 `payment_id`；页面显示处理中，订单保持 `PAYMENT_PENDING`。
+2. Recovery Worker 查同一家 PSP；PSP 也可能发 webhook。两条路径都使用条件更新，防止重复完成支付和重复记账。
+3. 确认成功后更新支付、ledger 和 outbox；确认没有扣款才可标记 `DECLINED`。仍无法确认则等待、对账或人工处理。
+
+如果服务在调用 PSP 后、记录超时前崩溃，记录可能仍是 `PENDING`。Worker 也要扫描过期的 PENDING；根据已保存的处理阶段判断下一步，不能只扫描 UNKNOWN，也不能假设 PSP 一定没收到。
+
+> "The customer clicks Pay and the request goes to XO. XO creates the order and starts the payment. The payment service saves a pending payment before calling the PSP. If the PSP confirms capture, we save the result and ledger entries in one transaction. If the PSP times out, we return pending through XO and check the same PSP later."
+
+## 6. Exactly once：每一层保护什么？
+
+| 层 | 做法 | 保护什么 |
+| --- | --- | --- |
+| 客户 -> XO | 稳定的 `checkout_id` + 订单唯一约束 | 同一 checkout 的双击不创建两个订单 |
+| XO -> Payment Service | `client_key` + 数据库唯一约束 + 请求指纹 | 同一个支付请求重试不重复创建 |
+| 同一订单 | 数据库原子约束：最多一个未决或已成功的尝试 | 双击或刷新时，即使 key 不同也不能同时发起两次扣款 |
+| 我们 -> PSP | 同一尝试使用稳定的 PSP key | **只有 PSP 保证幂等且仍在有效期内**，才可安全按约定重试 |
+| 本地完成 | 条件更新支付 + ledger 唯一约束，同一事务提交 | 并发响应、worker 和 webhook 不重复记录成功或记账 |
+| XO 订单通知 | 状态和 outbox 同事务；XO 在自己的事务里记录事件 ID 并条件更新订单 | 至少一次投递可能重复，但订单更新不重复生效 |
+
+**双击例子：** 同一 checkout 的两个请求到 XO，先复用同一个订单；到 Payment Service 后，即使带不同的 key，数据库也只允许一个仍可能成功的尝试。另一个返回已有支付或冲突，不再调用 PSP。只有第一次明确没有扣款，才允许新的尝试。若系统为同一个购物车创建了两个不同 checkout / 订单，单靠 Payment Service 的 `order_id` 约束不能跨订单去重。
+
+**保证边界：** PSP 不支持安全幂等时，不能因为“查不到”就认定没扣款：查询可能有延迟。我们可能必须保持 UNKNOWN 并人工处理。**最多扣一次是安全目标；最终自动完成还依赖 PSP 可用、查单能力和恢复机制，不能无条件承诺。**
+
+> "Messages can be delivered more than once. We use a unique key and an order-level constraint to prevent duplicate work. We also need the PSP's idempotency guarantee to make retries safe. If the result is still unknown, we wait instead of risking another charge."
+
+## 7. 同步、异步和 failover
+
+### 同步 -> 异步
+
+- **同步优先：** 正常情况下等 PSP 返回，用户可以直接看到结果。代价是 PSP 慢时占用线程或连接，所以要设置超时、限流和资源隔离。
+- **异步恢复：** 超时返回 202；worker 例如每 5 秒扫描到期的 `PENDING / UNKNOWN`，分批领取，事务外查询 PSP。未知时用退避和抖动安排下次查询；数字是示例，不是固定要求。
+- PSP webhook 要验签，先持久化再返回 2xx；按 PSP 账户和 `event_id` 去重。Webhook 可能在同步响应之前到达，因此请求 PSP 时带我们预先保存的 `payment_id` 作为引用，并保存无法立即匹配的事件。条件更新和 ledger 唯一约束防止并发重复完成。
+
+### Failover：先问是否已经发出去
+
+| 场景 | 处理 |
+| --- | --- |
+| Payment Service 或 worker 崩溃 | 数据已落库，其他实例在 lease 到期后接手；lease 只能减少并发，不能保证 PSP 只被调用一次 |
+| PSP 超时或结果未知 | **不切换另一家 PSP**；先查原 PSP。同一请求能否重试取决于原 PSP 的幂等保证 |
+| 能证明请求不可能被原 PSP 处理 | 才考虑切换，同时确保旧处理者不会晚发原请求；如果不能证明，就保持 UNKNOWN |
+| 数据库主实例切换 | 需要持久化、协调和 fencing，避免两个主节点同时写；无法安全确认写入权时暂停新支付。数据库 fencing 无法撤回已经发出的 PSP 请求 |
+
+不能仅凭“connect timeout”就断言请求没到 PSP；客户端、代理和协议的行为都可能不同。
+
+> "If the service crashes, another worker can recover the saved payment. If the PSP times out, I check the same PSP first. I only switch providers if I can prove the first request could not be processed."
+
+## 8. Ledger 和对账
+
+**Ledger：记录我们已确认的资金变化。** 例如 PSP 确认 capture £10 后，在本地同一个事务里更新支付并写一笔平衡的 journal：借记 PSP receivable £10、贷记 payment clearing £10。账户命名和会计规则是简化示例，需要财务确认；capture 不代表资金已到账。
+
+- 一笔 journal 包含同币种的平衡分录；对 `(payment_id, journal_type)` 建唯一约束，避免重复记账。状态更新、journal 和 outbox 要么一起提交，要么一起回滚。
+- UNKNOWN 不记“已确认收款”。分录保持可审计；发现错误通过追加更正或冲销分录，不静默覆盖历史。
+
+**对账：发现我们和 PSP 的差异。** 定期比较 PSP 的 capture 记录与本地支付 / ledger，匹配 PSP 引用、金额、币种和操作类型。报告可能延迟，所以先区分“尚未到达”和真实差异；长期不一致则告警、查单并人工处理。
+
+例如 PSP 显示成功、我们还是 UNKNOWN：先核实同一笔操作，再用条件更新和幂等 journal 写入本地结果。如果 PSP 显示两次成功，不能假装只有一次；需要调查并按业务发起退款或人工处理。
+
+**关系：** ledger 提供可审计的本地记录，对账发现外部差异；它们支持最终修复，但**不会自动防止重复扣款，也不保证所有差异一定能自动收敛**。
+
+> "The ledger records confirmed money movements. Reconciliation compares our records with the PSP and finds differences. Together they help us recover, but they do not replace idempotency."
+
+## 9. 1–2 分钟英文口述
+
+> "I'll design the merchant's payment service. The goal is to charge each order at most once, even if the customer clicks Pay twice or a request is retried."
 >
-> "The customer enters card details in the PSP's hosted fields. Our order service creates the order and owns the amount. The customer sends a payment token to our payment service. We save a payment attempt before calling the PSP."
+> "First, the customer clicks Pay and the request goes to XO. XO creates the order and starts a payment with an idempotency key. The payment service saves a pending payment and a stable PSP key. We use a database constraint so the same order cannot have two active payment attempts. Then we call the PSP outside the database transaction."
 >
-> "We use an idempotency key for retries, and we allow only one active payment attempt for an order. We also send a stable key and our attempt id to the PSP. If the PSP confirms capture, we save the payment result and an outbox event in one transaction. The order service handles the event and marks the order paid."
+> "If the PSP confirms capture, we update the payment, write the ledger entries and save an outbox event in one transaction. XO receives the result and marks the order paid."
 >
-> "If the PSP times out, we don't know the result. We keep the payment pending and return 202. A worker checks the PSP later. We also receive webhooks, verify the signature, save and deduplicate the event, and update the payment."
+> "If the PSP times out, the result is unknown. We return 202 and keep the payment pending. A worker checks the same PSP later, and we also handle webhooks. We don't switch providers unless we know the first request could not have been processed."
 >
-> "For refunds, we reserve the amount before calling the PSP. If the result is unknown, we keep it reserved until we can confirm it. We also reconcile our records with the PSP and alert on differences."
+> "The ledger records confirmed money movements, and reconciliation finds differences with the PSP. The trade-off is that an unknown payment may stay pending while we investigate."
 >
-> "That's the main flow. Would you like me to go deeper into retries, webhooks, or refunds?"
+> "That's the main flow. Would you like me to go deeper into idempotency, recovery or reconciliation?"
 
-## 10. 面试官追问：短句回答
+## 10. 关键追问
 
-**Q1. 为什么 PSP 已经有幂等，还要自己做？**
+**Q1. 为什么 PSP 有幂等，我们还要做本地幂等？**
 
-> "The PSP key protects the call to the PSP, if the PSP supports it. Our own key protects our API and payment records. We also need to stop a customer from creating a second active attempt with a different key."
+> "The PSP key protects the PSP call if the PSP supports it. Our key and order constraint protect our own API and prevent two active payment attempts."
 
-**Q2. Webhook 先于同步响应到达怎么办？**
+**Q2. 用户刷新后用了新 key 呢？**
 
-> "I save our attempt id before calling the PSP and send it as a reference. When the webhook arrives, I use that reference to find the attempt. If I cannot match it yet, I keep the event and retry. I don't drop it."
+> "The idempotency key alone is not enough. We also check the order in the database, so a new key cannot create another active payment for the same order."
 
-**Q3. 收到 webhook 后什么时候返回 2xx？**
+**Q3. Worker 和 webhook 同时收到成功怎么办？**
 
-> "I first verify the signature and save the event. Then I return 2xx and process it asynchronously. If I cannot save it, I return an error so the PSP can retry."
+> "Both use a conditional update. Only the one that changes the payment state writes the ledger and outbox in the same transaction. The ledger also has a unique constraint."
 
-**Q4. 订单已取消，但 PSP 后来确认支付成功？**
+**Q4. PSP 不支持幂等和可靠查单怎么办？**
 
-> "I don't ship the order, but I also don't ignore the payment. I record the success and start a refund, or send it for manual review. If the refund result is unknown, I keep checking it."
+> "I don't blindly resend. I keep the payment unknown, compare it with the PSP report, and send it for manual review if we still cannot confirm the result."
 
-**Q5. 怎么知道订单真的可以发货？**
+**Q5. Ledger 和对账能保证不重复扣款吗？**
 
-> "The order service verifies the payment event and updates the order with a conditional write. In this design, we only mark it paid after capture is confirmed. Fulfillment starts from an event saved with that order update."
+> "No. They help us record and find differences after a payment. To prevent a duplicate charge, we still need safe retries and the PSP's guarantees."
 
-**Q6. PSP 一直没有结果怎么办？**
-
-> "I keep the payment pending and alert on how long it has been pending. I query the PSP when possible and compare our records with the PSP report. If we still cannot confirm the result, someone needs to investigate."
-
-**结束语：**
-
-> "The main difference from a PSP design is that we call a PSP instead of banks. Our focus is keeping the order and payment in sync, and making retries, webhooks and refunds safe."
-
-**最后如果有时间，可以问面试官：**
-
-> "Which part of this design would you explore further?"
->
-> "What are the most common problems when integrating with a payment provider?"
+**记忆顺序：** `click -> XO 创建订单 -> Payment Service 保存 PENDING -> call PSP -> success / UNKNOWN -> ledger + outbox -> XO 更新订单 -> recovery / reconciliation`。
