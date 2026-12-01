@@ -47,7 +47,7 @@ Part B 支付状态（正确性）：幂等键 -> 先落库 PENDING -> 风控 ->
 | token 和加密有什么区别？ | token 是随机编号，和卡号没有数学关系，只能查 vault；加密的密文有密钥就能解开 | "A token is a random ID with no link to the card number, so you can only look it up in the vault. Encrypted data can be decrypted with the key." |
 | token 被偷了怎么办？ | 单独没用：它绑定商户，只有 Bank Adapter 能还原，一次性 token 很快过期 | "A stolen token is not useful alone. It belongs to one merchant, only the bank adapter can turn it back into a card number, and one-time tokens expire quickly." |
 | vault 挂了怎么办？ | 不绕过。未创建支付时可返回 503；已创建则保持 PENDING，由 worker 恢复，商户用同一个 key 查询或重试 | "We don't bypass it. If the payment already exists, it stays pending and a worker resumes it. The merchant uses the same key." |
-| 为什么卡号不经过 Payment Service？ | 这样只有 vault 和 Bank Adapter 需要通过最严格的合规审计，范围越小越好 | "So only the vault and the bank adapter are in the strictest compliance scope. A smaller scope is easier and safer." |
+| 为什么卡号不经过 Payment Service？ | 隔离卡号可以缩小 PCI 范围；具体范围还要根据连接、权限和合规评估确认 | "This reduces our PCI scope. The exact scope depends on the system and the compliance assessment." |
 | BIN 是什么？ | 卡号前 6 位，表示发卡银行、卡组织、卡类型 | "The BIN is the first six digits of the card. It tells us the issuing bank and card type, so we can use it for risk checks without the full number." |
 | 为什么能显示后四位？ | 信息量小，无法还原卡号，合规允许；单独一列，展示不需要解密 | "The last four digits can't rebuild the card number, and we store them in their own column, so showing them never needs decryption." |
 
@@ -72,9 +72,26 @@ Part B 支付状态（正确性）：幂等键 -> 先落库 PENDING -> 风控 ->
 
 **估算（说出来，不用精确）：**
 - 峰值 1–2k TPS，每笔支付约 1KB，每笔至少 2 次写（插入 PENDING、更新结果）。
-- 按平均 200 TPS 算，一年约 60 亿笔，每笔约 1KB，就是每年约 6TB，单库放不下也扛不住写入，所以**从一开始就按 transaction id 设计分片**（id 里带分片号），但流量没到之前不真正拆库。
+- 按平均 200 TPS 算，一年约 63 亿笔；假设每笔 1KB，原始数据约 6.3TB/年，还未计算索引、操作记录、副本和备份。是否分片取决于容量、保留期、访问模式和压测结果，不能仅凭估算断言单库不够。
 - 每次调银行前要调一次 vault 还原，所以 vault 的请求量和调银行同量级，是**关键路径**。
 - 存卡量远小于支付量，增长慢。
+
+### 1.1 如果题目要求 Global PSP：补问范围和 NFR
+
+这份设计默认先讲**授权**；capture、void、refund、结算和 FX 不要因为 AI 给了清单就全部默认纳入。先问面试官，这些功能需要设计到什么深度；被要求扩展生命周期时看 §4.8。
+
+| 问题 | 面试中的假设和取舍 |
+| --- | --- |
+| 规模与突发 | 例如**假设**平均 2,000 TPS、峰值 20,000 TPS（10 倍）；不是实际数据。明确突发持续时间、每商户分布和读写比例，再估算容量、压测和限流 |
+| 延迟 | 例如**目标**：我们的内部处理开销 p99 < 150ms，银行耗时另计；先定义计量边界和是否包括 vault、风控、数据库。数字要跟面试官确认，整体 p99 不能直接由各组件 p99 相加得到 |
+| 全球可用性 | 明确区域故障时哪些请求可以继续、哪些要等待或拒绝；入口可用不代表支付已经被安全接收，返回成功或 202 前必须持久化到可恢复存储 |
+| 一致性 | 支付/操作的本地状态用数据库事务和约束保证；报表、webhook 和对账可异步、最终一致。银行调用不在本地事务里，不能承诺跨银行的全局 ACID 或自动恰好一次 |
+| 区域间故障 | 可按支付指定一个主写区域，切换时通过协调、租约和 fencing 等机制防止旧主继续写；若无法安全确认写入权，宁可暂时不处理该支付。数据库 fencing 无法撤回旧区域已发出的银行请求，所以银行幂等、查单或对账仍然必需。跨区复制、RPO/RTO 和数据驻留需另行确认 |
+| FX | 如需 FX，先确认汇率来源、报价有效期、费用与锁价责任；记录 quote ID、币种、金额和到期时间。报价过期或结果未知时不能默认为有效；完整结算/FX 不在当前基线内 |
+
+CAP 不要简化成“整个系统既强一致又高可用”：网络分区时，针对同一支付的写入要说明**安全性和可用性之间的取舍**；其他独立读路径可以做不同选择。
+
+> "I'll first confirm which payment operations are in scope, the traffic and the latency target. I keep payment state consistent in the database, and use asynchronous processing for notifications and reporting. If a region fails, I won't let two regions process the same payment at the same time."
 
 ## 2. 总体架构
 
@@ -185,7 +202,7 @@ Part B 支付状态（正确性）：幂等键 -> 先落库 PENDING -> 风控 ->
 | Bank Adapter | 仅调银行那一刻，用完即丢 | 是 | 是 |
 | Card Vault | 是（加密保存） | 是 | 是 |
 
-**关键决定：卡号从不经过 Payment Service 和 Risk Service。** 好处：只有 vault 和 Bank Adapter 在 PCI 严格范围内。代价：每次调银行多一次 vault 调用。
+**关键决定：卡号从不经过 Payment Service 和 Risk Service。** 好处是缩小 PCI 范围；具体哪些组件仍在范围内，需按数据流、连接和权限评估。代价：每次调银行多一次 vault 调用。
 
 ## 3. Part A：卡数据怎么存、怎么保护
 
@@ -300,7 +317,7 @@ public final class CardNumber {
 
 ### 3.7 PCI 范围（一句话）
 
-收卡号的组件才在严格范围内。用 hosted fields + token，商户和我们的 Payment Service、Risk Service、Payment DB、日志都在范围之外，**只有 vault 和 Bank Adapter 要通过严格审计**，范围越小越好。
+hosted fields + token 可以减少接触卡数据的组件、缩小合规范围，但**不是说只有接触卡号的组件才可能在范围内**。商户页面及能连接或影响卡数据环境的系统是否纳入，需要依据实际数据流、访问和 PCI 评估确认。
 
 ### 3.8 Vault 的可用性、轮换和删除
 
@@ -373,7 +390,8 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
       - 插入成功 -> 我来处理
       - 冲突 -> 读已有记录：终态则返回原结果；PENDING 则返回 202；请求哈希不同则 409
  4. 向 vault 取 metadata：token 存在吗、属于这个商户吗、没过期吗？写入 last4/brand
-      - 失败 -> 终态 DECLINED/REJECTED，原因 INVALID_TOKEN（没调银行）
+      - 明确无效 -> 终态 REJECTED，原因 INVALID_TOKEN（没调银行）
+      - vault 不可用 -> 保持 PENDING，从该阶段恢复（见 §4.6）
  5. 调 Risk Service（短超时，见第 5 章）-> 保存 risk_decision
       - DECLINE -> 条件更新为 DECLINED(RISK)，返回，不调银行
  6. 调 Bank Adapter（带超时）：payment_id 作为银行引用
@@ -395,6 +413,10 @@ POST /v1/payments        Idempotency-Key: <商户生成的唯一值>
 | **崩溃或丢结果** | 调完银行进程挂了 | 恢复 worker 领取到期 PENDING，按阶段恢复；银行结果未知时先查询，是否能安全重发取决于银行的明确保证 |
 
 **并发相同 key：** 靠唯一约束原子抢占，先插入成功的处理，另一个读已有记录。**不能"先查再插"**，两个请求会同时查不到然后都插入。
+
+**三种结果：** 同 key、同内容、已完成 -> 返回已保存的结果；同 key、内容不同 -> 本设计返回 `409`；同 key、同内容、仍在处理 -> 返回 `202` 和原 `payment_id`。先比较约定的请求指纹，再按状态返回。key 的作用范围、保留时间和请求内容如何规范化，都需要成为 API 契约；不要只用原始 JSON 字节计算哈希。
+
+> "We save the merchant id and the idempotency key with a unique constraint. If the same request is completed, we return the saved result. If the body is different, we return 409. If it is still processing, we return 202 with the same payment id."
 
 **恢复 worker：** 按内部阶段和 `next_check_at` 领取到期的 PENDING；银行结果未知时查询同一家银行，明确结果后条件更新并写 outbox。lease 可以减少并发处理，但可能过期，不能保证银行操作只执行一次。详细步骤、重试和人工处理见 §4.6。
 
@@ -470,6 +492,16 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 - 每个 consumer 可有自己的重试和 DLQ；将失败消息**可靠写入 DLQ 后**才确认原消息，避免转移时丢失。排查、告警、权限控制和受控重放仍然需要。
 - Kafka 带来吞吐、解耦和独立消费的好处，也增加部署、监控、消息重复和顺序处理的复杂度；**不是因为有异步就必须用 Kafka**。
 
+#### E. 一个商户的 webhook 很慢，怎么保护其他商户？
+
+- 先用**共享 worker pool**，按商户限速、限制并发，并公平调度；商户返回超时或 5xx 时退避重试，不让一个商户占满全部 worker。
+- 如确有需要，可按商户或 endpoint 维护有上限、可过期的 circuit breaker 状态；打开时暂缓该商户投递，之后放少量请求试探。不必为每个商户建独立连接池。
+- 持续失败的事件可以放进**受限的慢车道**，与正常队列隔离，并保留重试、告警和 DLQ。慢车道不等于立即丢弃；必须防止慢商户在队列入口就阻塞其他商户。
+- 多实例时，商户并发和速率限制需要跨实例协调，不能仅靠每台机器的内存。代价是调度和协调复杂度；先用简单方案，观察后再加隔离。
+- Webhook 用 HMAC 签名保护真实性和完整性；接收方验证签名和时间戳、按 `event_id` 去重。签名不保证投递成功，密钥需要安全保存及轮换。
+
+> "I use a shared worker pool, but I limit the concurrency for each merchant. If one merchant is slow, we retry with backoff and move its events to a slow lane if needed. Other merchants can still receive their events. We sign each webhook and include an event id for deduplication."
+
 **口语版：**
 > "I call the bank synchronously first. If the result is unknown, I return pending and a worker checks the same bank later. When the payment reaches a final state, I save an outbox event in the same transaction. A worker sends the webhook and retries failures. If several services need the event, I can publish it to Kafka. Messages that keep failing go to a dead letter queue for investigation and replay."
 
@@ -484,12 +516,38 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 | --- | --- |
 | Adapter 无状态，不写支付状态 | 状态只由 Payment Service 条件更新，避免两处写 |
 | 发银行时带 `payment_id` 作引用 | 方便查询和对账；只有银行明确支持时才可作为幂等键 |
-| 超时、连接断开返回 **UNKNOWN，不是 FAILED** | 不知道银行有没有扣 |
+| 超时、连接断开或未知响应码无法确认结果时返回 **UNKNOWN，不是 FAILED** | 不知道银行是否已处理；只有银行明确拒绝才映射为 DECLINED |
 | 银行明确拒绝映射成统一的 decline code | 商户只看到一套错误码 |
 | 每家银行单独的超时、连接池、熔断、限流 | 一家慢，不拖垮其他银行 |
 | 卡号只放局部变量，用完清零，不写日志、不缓存 | 缩小泄露面 |
 
 > [TODO] 真实银行协议、查询一致性和幂等能力以实际银行为准。查询不到不一定意味着可以安全重发；不能确认时保持未知，走对账和人工处理。
+
+**多银行路由与超时：** 先按商户配置、支付方式、币种和银行可用性选择合适的收单方，记录 `bank_id`；是否支持 BIN、成本或成功率优化取决于数据和业务规则。只有**有证据证明原请求不可能被第一家处理**，才能考虑切换；connect timeout 的具体含义取决于客户端、代理和协议，不能一概视为安全。read timeout 或其他可能已发送的情况保持 UNKNOWN；也要确认备用银行适用该交易。
+
+> "I choose the bank using the merchant config, currency and bank availability, and save the bank id. If I can prove the first bank did not receive the request, I can try another bank. If the result is unknown, I stay with the same bank and check the status."
+
+### 4.8 如果范围扩大：Capture、Void 和 Refund
+
+当前 §4.3 是**授权阶段**的简化状态机；`AUTHORIZED` 在这里是授权操作的终态，不代表整个支付生命周期结束，也不等于已扣款。扩展时先确认银行能力与规则：
+
+- **Authorization**：银行批准并通常预留额度。
+- **Capture**：请求收取已授权金额；是否支持部分、多次 capture 由银行和业务规则决定。
+- **Void**：取消尚可取消的授权；不能假设对已 capture 金额也有效。
+- **Refund**：退还已 capture 的金额；可以按业务和银行规则支持部分退款。
+
+**数据模型：** `payments` 保存支付整体状态、币种及已授权/已 capture/已退款和待处理金额；`operations` 为每次授权、capture、void 或 refund 保存独立的 `operation_id`、操作类型、金额、商户幂等键、银行引用和处理状态。操作请求意图应保留不可变，处理状态会更新；需要完整审计时可追加状态变更事件。网络重试是同一个操作，不应凭空创建新的扣款操作。
+
+**例子：capture 与 void 并发**
+
+1. 在**短事务 1** 中检查商户权限和操作幂等，验证授权状态和可用金额；用行锁或 `version` 条件更新（CAS）原子预留 capture 金额并创建 PENDING operation，然后提交。操作和金额预留必须在同一事务；失败则一起回滚。
+2. 事务外调用银行，不持有数据库锁。并发 void 也要在事务中检查状态、待处理金额及版本；如业务规则不允许同时执行，本设计返回 `409`，不发银行。CAS 失败后先重新读取状态，再按 API 契约重试检查或返回冲突。
+3. 银行明确成功或拒绝后，在**短事务 2** 中条件更新对应 operation 和 payment 的累计金额，并写 outbox。只允许一个处理者完成该 operation，避免重复累计。明确拒绝时释放预留；结果未知时保留预留，后台查询或对账，不能立刻 void 或重复 capture。
+4. 部分 capture 要保证 `已 capture + 待 capture <= 已授权`；部分 refund 同样要预留，保证 `已退款 + 待退款 <= 已 capture`。是否可释放剩余授权或继续 capture 取决于银行和 API 规则。
+
+`payments + operations` 是支付状态和操作记录，**不等于完整 ledger**；如果题目要求资金账本，还需明确账户、不可变分录和借贷平衡，并设计其与外部银行及对账的关系。
+
+> "For the full lifecycle, I keep the payment and its operations separately. For a capture, I first reserve the amount and create a pending operation in one short transaction. Then I call the bank without holding a database lock. If the result is clear, I update the operation and payment in another transaction. If the result is unknown, I keep the amount reserved and check the bank later."
 
 ## 5. Risk Service 集成（之前没特别练的部分）
 
@@ -515,7 +573,7 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 | 环境 | 客户 IP、设备指纹、邮箱哈希（由商户或 hosted fields 提供） |
 | 历史 | 同一指纹在最近 N 分钟的次数、失败次数、跨商户的使用情况 |
 
-**为什么用 `pan_fingerprint`：** 风控最常见的规则是"同一张卡在短时间内被尝试很多次"（速度检查）。有了指纹，不需要卡号也能认出"同一张卡"。这样风控服务**不进入 PCI 范围**。
+**为什么用 `pan_fingerprint`：** 风控最常见的规则是"同一张卡在短时间内被尝试很多次"（速度检查）。有了指纹，不需要卡号也能认出"同一张卡"；这有助于缩小 PCI 范围，具体仍需合规评估。
 
 ### 5.3 风控返回什么，我们怎么处理
 
@@ -571,12 +629,22 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 | 位置 | 做法 |
 | --- | --- |
 | Gateway、Payment Service、Bank Adapter、Risk 调用层 | **无状态**，加机器 |
-| Payment DB | 索引和短事务 -> 读写分离（写后读走主库）-> **按 transaction id 分片**（分片号在 id 里；创建时按 `hash(merchant_id, key)` 路由，保证同 key 重试落同一分片）；按商户的报表走 CDC 同步的读库 |
+| Payment DB | 索引和短事务 -> 读写分离（写后读走主库）-> 必要时按稳定的 `hash(merchant_id, key)` 路由创建支付，ID 带分片信息；按商户的报表可走 CDC 同步的读库。细节和幂等边界见 §6.2.1 |
 | Vault | 无状态多副本，数据库按 `card_id` 分片，不缓存卡号 |
 | 银行、风控（外部或慢） | 超时、**每个下游单独连接池（舱壁）**、熔断、退避重试、按商户限流 |
 | 非关键路径 | webhook 先由 worker 读取 outbox；多个组件需要事件时可加 Kafka，和主流程解耦 |
 
 详见 `payment-endpoint-validation.md` §12 和 `payment-processor-design-prep.md` §6。
+
+### 6.2.1 分片、大商户和报表：不要只看 ID
+
+- **创建与幂等一起设计**：创建时还没有 `payment_id`，本方案用 `hash(merchant_id, idempotency_key)` 路由到稳定的逻辑分片，在该分片用唯一约束防并发重复；ID 里记录可解析的分片信息，方便 GET 和后续操作。扩缩容需要稳定的分片映射和迁移协议，不能随意更改取模数，否则重试可能路由到另一片。
+- **后续操作**：capture/refund 等可以按 `payment_id` 找原分片。若这些操作的幂等键要求**商户全局唯一**，而不同支付分布在不同分片，单片唯一约束不够；要么用可靠的全局幂等目录，要么把唯一约束的范围明确设计成 `(merchant_id, payment_id, operation_type, idempotency_key)`，并向商户说明。
+- **UUIDv7 不是分片方案**：时间有序 ID 有助于按时间排列，但范围分片可能集中写最新分片；它本身不保证写入均匀，也不能保证 B-tree 不分裂。分布取决于路由方式、索引和负载，需要测量。
+- **商户查询**：支付被打散后，按商户查询可能跨分片；可用 CDC/outbox 把数据异步投影到商户维度的读库或分析库。读库可能有延迟，支付状态和资金决策仍以主写库为准。对读库做数据最小化和权限控制。
+- **大商户**：把同一商户的不同 key 打散可以缓解单片热点，**不保证没有热点**；仍需监控流量、限流、独立资源配额。极大商户可考虑单独的 cell 或物理资源隔离，但要处理容量、迁移和运维成本。
+
+> "I first add indexes and keep the transactions short. If we need sharding, I route new payments using the merchant id and idempotency key, so retries reach the same shard. I put the shard information in the payment id for later lookups. Merchant reports can use a separate read store, but it may be behind the payment database."
 
 ### 6.3 可观测
 
@@ -624,9 +692,9 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 >
 > **Payment flow and retries.** The merchant sends the token, the amount and an idempotency key. We insert the payment as pending, with a unique constraint on merchant id and key, so concurrent duplicates are handled by the database. Then we call risk, then the bank adapter. The bank adapter gets the card number from the vault, calls the bank with our payment id as the reference, and returns approved, declined or unknown. A timeout is unknown, not failed. We keep it pending, and a recovery worker with a lease asks the bank using the same reference. Status updates are conditional and only move forward, and reconciliation is the last safety net.
 >
-> **Risk.** The risk check runs after we save the payment and before we call the bank. We send only masked features: BIN, last four, brand and a keyed fingerprint of the card, plus amount, IP and device, so risk is outside PCI scope. We save the decision, so a retry doesn't re-score. If the risk service times out, we fail open with local rules, mark the payment unscored, and alert. High-risk merchants can fail closed.
+> **Risk.** The risk check runs after we save the payment and before we call the bank. We send only masked features: BIN, last four, brand and a keyed fingerprint of the card, plus amount, IP and device. This helps reduce PCI scope, but the exact scope needs assessment. We save the decision, so a retry doesn't re-score. If the risk service times out, we fail open with local rules, mark the payment unscored, and alert. High-risk merchants can fail closed.
 >
-> **Scaling.** The services are stateless, so I add instances. The database is the first bottleneck, so I'd add indexes and short transactions, then replicas, then shard by transaction id. Each external dependency gets its own timeout, connection pool and circuit breaker.
+> **Scaling.** The services are stateless, so I can add instances. I'd first measure the bottleneck, then use indexes and short transactions for the database. If we need sharding, I route by merchant id and idempotency key, so retries reach the same shard. Each external dependency gets its own timeout, connection pool and circuit breaker.
 >
 > **Trade-offs.** Every payment depends on the vault, so it must be highly available, and I never cache the card number. Does this cover what you wanted, or should I go deeper on one part?
 
@@ -634,18 +702,18 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 
 | 追问 | 答案要点 | English（简短版） |
 | --- | --- | --- |
-| 为什么不直接加密后存在业务库？ | 业务库访问面大，会把整个系统拉进 PCI 范围；隔离后只有 vault 要审计 | The business database has a wide access surface, so it would pull the whole system into compliance scope. With a separate vault, only the vault is audited. |
+| 为什么不直接加密后存在业务库？ | 业务库访问面大，集中隔离可以缩小 PCI 范围；具体范围需评估 | A separate vault limits access to the card number and helps reduce PCI scope. The exact scope needs assessment. |
 | 后四位为什么不每次解密取？ | 展示是高频读，每次解密扩大风险面，增加 KMS 调用；后四位低敏感，单独存 | Showing the last four is a frequent read. Decrypting each time adds risk and key service calls, and the last four are low-sensitivity, so I store them separately. |
 | token 为什么要随机？ | 由卡号推算（哈希或可逆加密）的 token，拿到后可能反推卡号 | A token made from the card number, by a hash or reversible encryption, might be used to work out the card number. A random token has no link to it. |
 | 怎么识别同一张卡？ | 带密钥的 HMAC 指纹，不用明文，也不用后四位（会重复） | A keyed HMAC fingerprint of the card number. Not the plain number, and not the last four, because those repeat across cards. |
-| 风控为什么不给卡号？ | 风控不应进入 PCI 范围；指纹、BIN、last4 足够做速度和地区规则 | The risk service should stay out of compliance scope. The fingerprint, BIN and last four are enough for velocity and country rules. |
+| 风控为什么不给卡号？ | 指纹、BIN、last4 可用于部分速度和地区规则，减少卡号流转和合规范围 | The fingerprint, BIN and last four support some risk rules, so we don't need to send the full card number. |
 | 风控挂了怎么办？ | 默认放行 + 本地规则 + 标记未评分 + 告警；高风险商户可 fail closed | By default, allow the payment, apply simple local rules, mark it unscored, and alert. For high-risk merchants, fail closed instead. |
 | 风控的结果重试时怎么办？ | 保存在记录上，重试直接复用，不重新评分 | The decision is saved on the payment record, so a retry reuses it and does not score again. |
 | 一次性 token 重试会不会失效？ | 第一次使用时绑定 payment_id，同一支付可重复还原，别的支付不能用 | The token is bound to the payment id on first use. The same payment can use it again on retry, but no other payment can. |
 | 银行超时为什么不返回 Declined？ | 不知道有没有扣款，返回 Declined 商户可能换 key 重试，造成重复扣款 | We don't know if the card was charged. If we say Declined, the merchant may retry with a new key and charge the customer twice. |
 | 两个并发相同 key 怎么办？ | 唯一约束原子抢占，不是先查再插 | A unique constraint on the key decides the winner in one atomic step. It is not check-then-insert. |
 | 崩溃在银行调用之后怎么办？ | PENDING 记录加恢复 worker 加银行引用查询，对账兜底 | The payment stays PENDING. A recovery worker asks the bank with the same payment id, and reconciliation is the final safety net. |
-| 为什么按 transaction id 分片？ | 一笔支付和它的 capture、refund 在一起，大商户被打散；商户报表走读库 | A payment, its capture and its refund stay together, and a big merchant is spread across shards. Merchant reports use a read database. |
+| 为什么把支付和后续操作放同一分片？ | capture、refund 可和支付做本地短事务；大商户的不同支付可被打散，商户报表可走读库 | A payment and its operations stay together, so we can update them in one transaction. Merchant reports can use a separate read store. |
 | 创建时没有 id，怎么保证幂等？ | 按 `hash(merchant_id, key)` 路由到分片，同 key 重试落同一分片 | Route by hash of merchant id and idempotency key, so a retry with the same key lands on the same shard. |
 | vault 成为单点怎么办？ | 无状态多副本、多可用区、数据库主从；失败时明确返回，商户用同一个 key 重试 | Run many stateless copies across zones, with a primary and replicas for the database. On failure, return a clear error and let the merchant retry with the same key. |
 | 密钥泄露怎么办？ | 轮换 KEK，重新加密 DEK；分层密钥缩小影响；检测和告警 | Rotate the master key and re-encrypt the data keys. Layered keys limit the damage, and we detect and alert on unusual use. |
@@ -685,7 +753,7 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 > "A stolen token alone is not useful. It is tied to the merchant, and it expires in about 15 minutes. It is random, so nobody can work out the card number from it. It is also tied to one payment: the first time it is used, the vault ties it to the payment id with a conditional update, so another payment can't use it. Only the bank adapter can turn it back into a card number, through mTLS and a whitelist. Also, the attacker needs the merchant's API key to call us, and the API gateway checks the hash of the key."
 
 **Q10. 每天 8000 万行，数据库怎么扩？分片后幂等怎么办？**
-> "First, we add indexes, keep transactions short, add read replicas, and archive old data. If one database is still not enough, we shard the payment table by payment id. But when we create a payment, there is no payment id yet. So we shard by the hash of the idempotency key and the merchant id. The unique constraint is on the same two fields, so even if a retry happens, it is routed to the same shard and deduped. We also build the shard id into the payment id, like pay_{shard_id}_{random_string}, so GET and the recovery worker can find the right shard quickly. The downside is that one merchant's transactions are spread across shards, so merchant reports are not friendly. One solution is a separate read table, filled from the outbox. A good side effect is that a big merchant is spread out, so there is no hot shard."
+> "First, we add indexes, keep transactions short, add read replicas, and archive old data. If one database is still not enough, we route new payments by the merchant id and idempotency key. A retry reaches the same shard, where the unique constraint prevents duplicates. We include shard information in the payment id for later lookups. Merchant reports can use a separate read store, but that store may be behind. This also spreads a large merchant's payments, although we still need to monitor for hot shards."
 
 **Q11. 银行扣了钱，但我们记成 DECLINED 或 PENDING，怎么发现和修复？**
 > "That can happen for many reasons, and that's exactly why we need reconciliation. Every day, we compare the bank file with our payment records, matched by payment id, amount and currency. If they don't match, first we update the real status in our system and tell the merchant through an outbox webhook. But if our record is already DECLINED and the bank charged the card, we don't change it silently. We refund or reverse it, with an audit record. Second, we find out why it happened, and fix the root cause."
@@ -704,7 +772,7 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 **常见错误（模拟面试里出现过）：**
 - 被问"token 本身"，却去讲 API key。先答被问的，再补外层保护。
 - "token 不能反推出商户"：应该说**不能反推出卡号**。
-- 大商户被打散是**好处**（无热点），代价是报表要跨分片。
+- 大商户被打散可以缓解热点，但不能保证没有热点；代价是报表可能跨分片。
 - 每题第一句直接给结论，最后一句说 trade-off。
 
 **一次性 token 的一句话（Q 之外）：**
@@ -762,6 +830,63 @@ Webhook 持续失败、达到重试上限或时限后，把事件标记为 `FAIL
 - 一上来就讲细节（加密算法、表结构），没有全貌。
 - 拆成三四块以上，听的人记不住；**两块最清楚**。
 - 总结后不问面试官，错过引导 deep dive 的机会。
+
+## 9.7 Global PSP 扩展：简单英语串关键词
+
+**怎么练：先把整个流程讲顺，再练关键追问。** 不需要一口气讲完所有细节，也不需要逐字背诵；记住下面的主线和每段第一句。数字和范围都是例子，要先和面试官确认。
+
+### 一条主线：1–2 分钟概览
+
+**中文记忆顺序：** 确认范围 -> 收卡换 token -> 商户请求 -> 落库防重 -> 风控和路由 -> 银行 -> 超时恢复 -> 通知。
+
+> **Scope.** "First, let me confirm the scope. I’ll start with card authorization for multiple merchants. We can add capture and refund if needed."
+>
+> **Card data.** "The customer enters the card details in the vault’s hosted fields. The vault returns a token, so the merchant sends us the token instead of the card number."
+>
+> **Payment request.** "The merchant sends the token, the amount, and an idempotency key. We authenticate the merchant, validate the request, and save a pending payment. A unique constraint prevents duplicate payments for the same key."
+>
+> **Bank call.** "Next, we check risk and choose a bank. The bank adapter gets the card number from the vault and calls the bank. If the bank gives us a clear result, we update the payment and return it to the merchant."
+>
+> **Unknown result.** "If the bank times out, we don’t know whether it processed the payment. So we keep it pending and return 202. A worker checks the same bank later. We don’t switch banks unless we know the first bank could not have processed it."
+>
+> **Notification.** "When we save the final result, we also save an outbox event in the same transaction. A worker sends the webhook and retries if delivery fails. If other services need the event, we can add Kafka."
+>
+> **Next.** "That’s the main flow. Would you like me to go deeper on card security, payment recovery, or another part?"
+
+**如何接追问：** 银行超时看 Q4；幂等看 Q2；capture/void 看 Q3；慢商户看 Q5；多区域看 Q6；完整步骤分别在 §4.5、§4.6 和 §4.8。面试官打断时，先回答他的问题，不必坚持讲完概览。
+
+### 关键问题：短句回答
+
+**Q1. 怎么开场？** `scope -> traffic -> latency -> consistency`
+
+> "First, I want to confirm the scope. Are we only handling authorization, or do we also need capture and refund? How much traffic should we expect? I also want to agree on the latency target. For payment state, correctness comes first. Webhooks and reports can be updated later."
+
+**Q2. 幂等和并发怎么处理？** `key -> unique constraint -> three results`
+
+> "The merchant sends an idempotency key with each payment. We save the merchant id and the key with a unique constraint. If the same request is completed, we return the saved result. If it is still processing, we return 202. If the same key has a different request body, we return 409."
+
+**Q3. Capture 和 void 同时到怎么办？** `payment -> operation -> reserve -> bank -> update`
+
+> "I keep the payment and its operations separately. For a capture, I check the available amount and reserve it in a short database transaction. Then I call the bank without holding the database lock. If a void comes at the same time, I check the payment state and the pending amount. If the two operations conflict, I return 409. If the bank result is unknown, I keep the amount reserved and check the bank later."
+
+**Q4. 银行超时可以换一家吗？** `prove -> fail over / unknown -> same bank`
+
+> "I only switch banks if I can prove the first bank could not have processed the request. A connect timeout does not always prove that. If the result is unknown, I keep the payment pending and check the same bank. If the bank supports idempotent retries, I follow its rules and use the same reference."
+
+**Q5. 一个商户 webhook 很慢怎么办？** `shared pool -> merchant limit -> backoff -> slow lane`
+
+> "I use a shared worker pool and limit how many requests each merchant can use. If a merchant is slow, we retry with backoff. If needed, we move its events to a slow lane, so other merchants can still receive theirs. After too many failures, we alert and keep the event for investigation and replay."
+
+**Q6. 全球多区域怎么处理？** `one writer -> failover -> bank still unknown`
+
+> "I choose one region to update each payment. If that region fails, I first make sure the old region can no longer write before another region takes over. If I cannot do that safely, I pause that payment. A database lock cannot take back a bank request that was already sent, so I still need the bank's idempotency or a status check."
+
+**卡住时用的短句：**
+- "Let me start with the normal flow."（先讲正常流程）
+- "The problem is that we don't know the result."（指出问题）
+- "So I keep it pending and check it later."（说出决定）
+- "The trade-off is that this adds more complexity."（说出代价）
+- "Does this match what you had in mind?"（确认范围）
 
 ## 10. 待确认（不要编）
 
