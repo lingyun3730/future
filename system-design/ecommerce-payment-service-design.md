@@ -38,26 +38,41 @@
 
 **怎么画：** 先画用户、Order Service、Payment Service 和 PSP；再画各自的数据库；最后加 webhook、outbox 和后台恢复。Kafka 不是第一版的必选项。
 
-```text
-Customer / Browser -- card details --> PSP hosted fields
-Customer / Browser <-- payment token -- PSP
-        |
-        | checkout / token
-        v
-   E-commerce API ---> Order Service ---> Order DB (orders + outbox)
-        |                   |
-        |                   | order id + server-verified amount
-        v                   v
-   Payment Service ---------------------> PSP
-        |        ^                         |
-        |        | verified webhook        |
-        v        +-------------------------+
-    Payment DB
-  (payments, attempts, refunds, inbox, outbox)
-        |               |
-        |               +--> Recovery Worker --> PSP status API
-        v
-  Outbox relay --> Order Service --> Order DB --> fulfillment
+```mermaid
+flowchart LR
+    Customer["Customer / Browser"]
+
+    subgraph Merchant["E-commerce"]
+        API["E-commerce API"]
+        Order["Order Service"]
+        OrderDB[("Order DB<br/>Orders + Outbox")]
+        Payment["Payment Service"]
+        PaymentDB[("Payment DB<br/>Payments, Attempts, Refunds<br/>Inbox + Outbox")]
+        Recovery["Recovery Worker"]
+        Relay["Outbox Relay"]
+        Fulfillment["Fulfillment"]
+    end
+
+    subgraph Provider["External PSP"]
+        Hosted["Hosted Fields"]
+        PSP["PSP API / Webhooks"]
+    end
+
+    Customer -->|"Card details"| Hosted
+    Hosted -->|"Payment token"| Customer
+    Customer -->|"Checkout + token"| API
+    API -->|"Order"| Order
+    API -->|"Payment"| Payment
+    Payment -->|"Verify order + amount"| Order
+    Order -->|"Read / write"| OrderDB
+    Payment -->|"Read / write"| PaymentDB
+    Payment -->|"Payment / refund"| PSP
+    PSP -->|"Signed webhook"| Payment
+    Recovery -->|"Scan pending"| PaymentDB
+    Recovery -->|"Check status"| PSP
+    PaymentDB -->|"Outbox event"| Relay
+    Relay -->|"Payment / refund result"| Order
+    OrderDB -->|"Fulfillment outbox event"| Fulfillment
 ```
 
 - **Order Service**：创建订单，提供可信的金额、币种和订单状态；接收支付结果后更新订单。
