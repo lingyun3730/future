@@ -8,6 +8,24 @@
 
 > **重要前提：** 我们的数据库只能控制本地状态。防止 PSP 重复扣款还依赖 PSP 的幂等保证或可靠查单；如果结果无法确认，就保持 UNKNOWN，而不是承诺一定能自动完成。
 
+## 面试重点：只围绕 Payment Service
+
+先讲一笔支付，再围绕三个问题深挖：
+
+1. **怎么防重复？** `client_key` 防同一请求重试；订单级唯一约束防同一订单用不同 key 并发发起支付；AUTH 和 CAPTURE 各有自己的 PSP 幂等键。
+2. **怎么恢复失败？** 调 PSP 前保存 operation；超时是 UNKNOWN，不是失败。Worker 查原 PSP，或处理 PSP webhook；无法确认时继续等待或人工处理。
+3. **怎么记录和核对？** 只对确认成功的 capture 记 ledger，防止重复记账；对账发现本地与 PSP 的差异，不代替 PSP 幂等。
+
+**容易说错：**
+
+- `AUTHORIZED` 不等于已扣款；`CAPTURED` 也不等于资金已经 settlement。
+- PSP 超时、部分 5xx 或查单暂时找不到，不代表请求一定失败；不能盲目重发或切换 PSP。
+- Capture 明确失败，不代表旧授权已释放；确认未 capture 且授权已撤销或过期后，才能关闭旧尝试。
+- 数据库约束和 worker lease 只控制本地处理，不能单独保证 PSP 只执行一次；安全重试要看 PSP 的幂等契约及有效期。
+- 一次订单可以有多次**安全结束后的**支付尝试；但已有成功支付，或旧尝试仍可能成功时，不能新建尝试。
+
+**XO 只作为调用方：** 它保存订单和当前 `client_key`，从 Payment Service 取得支付状态。第一版通过同步响应和状态查询更新订单，不展开 XO 的消息队列、outbox 或事件去重。
+
 ## 1. Clarify：先问清楚
 
 | 问题 | 简单英语 | 练习假设 |
@@ -25,26 +43,27 @@
 flowchart LR
     User["Customer<br/>Click Pay"]
     XO["XO Service<br/>Checkout Orchestration"]
-    OrderDB[("Order DB<br/>Orders + Dispatch Task")]
+    OrderDB[("Order DB<br/>Orders")]
     Service["Payment Service"]
-    DB[("Payment DB<br/>Payments + Operations<br/>Ledger + Outbox")]
+    DB[("Payment DB<br/>Payments + Operations<br/>Ledger")]
     PSP["External PSP"]
     Worker["Recovery Worker"]
 
     User -->|"Pay"| XO
-    XO -->|"Initiate payment"| Service
+    XO -->|"Initiate / query payment"| Service
     Service -->|"Authorize / Capture"| PSP
     PSP -->|"Result / webhook"| Service
     XO -->|"Order"| OrderDB
     Service -->|"Payment + ledger"| DB
-    DB -->|"Outbox event"| XO
     Worker -->|"Scan pending"| DB
     Worker -->|"Recover / check PSP"| Service
 ```
 
-**读图：** XO 创建订单并发起支付；Payment Service 先写自己的数据库，再调用 PSP。PSP 超时后，Recovery Worker 通过 Payment Service 查询 PSP；确认结果后，支付状态、ledger 和 outbox 在同一个本地事务里更新。XO 接收结果，幂等更新自己的订单。同步响应沿请求路径返回，图中不再画返回箭头。
+**读图：** XO 创建订单并发起支付；Payment Service 先写自己的数据库，再调用 PSP。PSP 超时后，Recovery Worker 通过 Payment Service 查询 PSP；确认 capture 后，支付状态和 ledger 在同一个本地事务里更新。XO 根据同步响应或查询结果更新自己的订单；订单状态可能短暂滞后。
 
-**职责：** 本例把 Order Service 的简化职责放在 XO 中：XO 管订单和结账编排；Payment Service 管支付尝试、PSP 和 ledger。真实系统也可以把 Order Service 单独拆出来。图里不画 Kafka：简单方案可以由 worker 直接读数据库的 outbox；以后多个组件需要事件时再考虑队列。
+XO 可以定期查询仍为 `PAYMENT_PENDING` 的订单，不依赖用户一直在线。若查询结果属于旧尝试，不能覆盖当前状态；发现旧尝试意外 capture 成功时，需要告警和调查，不能静默忽略。
+
+**职责：** XO 管订单和结账编排；Payment Service 管支付尝试、PSP 和 ledger。第一版由 XO 查询 Payment Service，不引入订单通知的 outbox 或 Kafka；需要主动通知多个消费者时，再讨论事件方案。
 
 ## 3. API：一个 Pay 按钮，两步支付
 
@@ -62,6 +81,8 @@ Idempotency-Key: <client_key>
 { "order_id": "ord_123", "payment_token": "tok_..." }
 
 GET /payments/{payment_id}
+GET /payments/by-attempt?order_id=ord_123
+Idempotency-Key: <client_key>
 
 PSP -> Payment Service
 POST /webhooks/psp
@@ -73,12 +94,14 @@ POST /webhooks/psp
 | --- | --- |
 | capture 已确认 | `200`，`{ "payment_id": "pay_123", "status": "CAPTURED" }` |
 | authorization 明确拒绝 | `200`，`{ "payment_id": "pay_123", "status": "AUTH_DECLINED" }`；这是本例的 API 契约 |
-| authorization 或 capture 仍在处理 / 未知 | `202`，`{ "payment_id": "pay_123", "status": "AUTH_UNKNOWN" }` 等；通过 XO 查询，等待后续通知 |
+| authorization 或 capture 仍在处理 / 未知 | `202`，`{ "payment_id": "pay_123", "status": "AUTH_UNKNOWN" }` 等；通过 XO 查询 |
 | capture 明确失败但授权尚未释放 | `202`，`{ "payment_id": "pay_123", "status": "CAPTURE_FAILED" }`；订单仍待处理，不能立即创建新支付 |
 | 相同 key、请求内容不同 | `409` |
 | 订单或请求无效 | `400 / 422`，不调用 PSP |
 
 XO 验证用户和订单；Payment Service 认证 XO，并获取或验证服务端冻结的订单快照。**不信任浏览器传入的金额。** PSP 的 webhook 按供应商协议验签后处理，`GET` 查询也必须经过授权。
+
+如果 XO 因超时没有拿到 `payment_id`，可用 `order_id` 和原 `client_key` 查该尝试，或在请求数据仍可安全使用时用原 key 重试 `POST /payments`。查不到不一定意味着原请求不可能晚到；不能仅凭查不到就换 key 发起新支付。
 
 > "The customer calls XO once. XO creates the payment. The payment service authorizes first, then captures the full amount. If either step is still pending, we return 202 and the customer can check the status."
 
@@ -92,7 +115,6 @@ XO 和 Payment Service 各有自己的数据库，**不是一个跨服务事务*
 | `payments` | `payment_id` (PK), `order_id`, `client_key`, `request_hash`, `amount`, `currency`, `status` | 一条记录是一笔支付尝试的**整体状态** |
 | `payment_operations` | `operation_id` (PK), `payment_id`, `type`, `status`, `psp_key`, `psp_reference`, `next_check_at`, `lease_owner`, `lease_until` | 一条记录对应一次 AUTH 或 CAPTURE 操作，分别记录恢复信息 |
 | `ledger` | `journal_id`, `payment_id`, 平衡的借贷分录 | 记录已确认的资金变化；一个成功 capture 只记一次 |
-| `outbox` | `event_id`, `order_id`, `client_key`, `payment_id`, `type`, 投递状态 | 可靠通知 XO，并关联当前支付尝试 |
 | `webhook_inbox` | PSP 账户、`event_id`, 处理状态 | 持久化并去重 PSP webhook |
 
 - `checkout_id` 在结账开始时稳定生成；XO 用唯一约束防止同一 checkout 因双击创建两个订单。刷新或重试要复用这个 checkout；不能在旧 checkout 结果未知时自动创建新的 checkout。
@@ -125,9 +147,22 @@ WHERE status IN ('AUTH_PENDING', 'AUTH_UNKNOWN', 'AUTHORIZED',
                  'CAPTURE_FAILED', 'CAPTURED');
 ```
 
+不同 key 的两个请求同时插入时，订单级索引只允许一个插入成功；另一个按请求 key 和订单状态返回已有结果或冲突，不发起新的 PSP 操作。不要先查再插：两个请求可能同时查不到。新增支付状态时要检查是否需要加入索引；此索引示例只覆盖本例列出的状态。
+
 `CAPTURE_FAILED` 仍在约束里：capture 明确失败不代表已有授权自动释放。要在确认未 capture 且授权已撤销或过期后，才可安全关闭该支付并考虑新尝试。退款、部分 capture 等需要扩展操作模型。
 
 **订单状态只需先记三个：** `CREATED -> PAYMENT_PENDING -> PAID`。授权明确拒绝时 XO 可以记录 `PAYMENT_FAILED`，用户主动重试后创建新的支付尝试；capture 失败但授权未释放或任何操作结果未知时，订单仍需等待处理，不能直接新建尝试。
+
+### 表和失败恢复怎么对应？
+
+| 失败或并发场景 | Payment Service 如何恢复 |
+| --- | --- |
+| 相同 key 重试或不同 key 双击 | 用 `payments` 的请求级和订单级约束识别已有尝试或拒绝冲突 |
+| 授权成功后、发起 capture 前崩溃 | 授权状态和 CAPTURE operation 在同一事务中保存；worker 找到待执行 operation 并继续处理 |
+| PSP capture 成功后、本地保存结果前崩溃 | worker 扫描未完成的 CAPTURE operation，使用已保存且 PSP 支持的引用查原 PSP；查不到不等于失败 |
+| worker 和 webhook 同时确认 capture | 条件更新 operation 和 payment，在同一事务中写 ledger；journal 的唯一约束防止重复记账 |
+
+授权引用用于将 capture 关联到授权，**不是默认的 capture 幂等键**。CAPTURE operation 在调用前保存自己的 `psp_key`；lease 只能减少并发，不能代替 PSP 对该 key 的幂等保证。
 
 ## 5. 状态机：区分 authorization 和 capture
 
@@ -170,17 +205,17 @@ stateDiagram-v2
 1. 客户在 shopping cart 点击 Pay，**请求先到 XO**。XO 创建或复用订单，保存 `PAYMENT_PENDING` 和本次 `client_key`；同一 checkout 的双击复用同一订单。
 2. XO 调用 Payment Service，传入 `order_id`、支付 token 和稳定的 `Idempotency-Key`。Payment Service 验证 XO 和订单快照，在短事务中防重，保存 `AUTH_PENDING`、AUTH operation 和该操作的 `psp_key`，然后提交。
 3. Payment Service 在事务外调用 PSP authorization；不在等待网络时持有数据库锁。明确授权成功后，在本地事务中更新 AUTH operation 和 `AUTHORIZED`，并保存 CAPTURE operation、独立的 `psp_key` 和待执行任务。即使随后进程崩溃，worker 也能恢复 capture。
-4. 处理者领取 capture 任务，更新为 `CAPTURE_PENDING` 并在事务外使用授权引用调用 PSP。同步路径和 worker 需领取同一操作；lease 不能代替 PSP 幂等。PSP 确认 capture 后，在一个本地事务中完成 CAPTURE operation、将支付改为 `CAPTURED`、写入 ledger 和 outbox。
-5. XO 根据同步响应或 outbox 事件，检查 `order_id` 和当前 `client_key`，幂等地标记订单 PAID；重复或旧尝试的事件不能覆盖当前状态。支付结果已确认，但异步通知时订单展示可能短暂滞后。
+4. 处理者领取 capture 任务，更新为 `CAPTURE_PENDING` 并在事务外使用授权引用调用 PSP。同步路径和 worker 需领取同一操作；lease 不能代替 PSP 幂等。PSP 确认 capture 后，在一个本地事务中完成 CAPTURE operation、将支付改为 `CAPTURED` 并写入 ledger。
+5. XO 根据同步响应或状态查询结果，检查 `order_id` 和当前 `client_key`，幂等地标记订单 PAID。支付结果已确认，但订单展示可能短暂滞后。
 
-如果 PSP 明确拒绝 authorization，Payment Service 在同一个事务里保存 `AUTH_DECLINED` 和 outbox 事件，不写成功的 ledger；XO 收到后将对应尝试标为失败。如果 capture 明确失败，记录 `CAPTURE_FAILED` 并通知 XO，但已有授权可能仍有效，不能直接认为可以发起新支付。
+如果 PSP 明确拒绝 authorization，Payment Service 保存 `AUTH_DECLINED`，不写成功的 ledger；XO 从响应或查询结果得知失败。如果 capture 明确失败，记录 `CAPTURE_FAILED`，但已有授权可能仍有效，不能直接认为可以发起新支付。
 
 XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务中同时保存订单状态和待派发任务，恢复时用**相同 `client_key`** 重试 Payment Service。支付 token 是否允许安全短期保存、是否仍有效取决于 PSP；如果不可恢复，需要先确认旧请求未造成支付，再让用户重新输入，不能假设一定能自动继续。
 
 **如果 PSP 超时：**
 
 1. **Authorization 超时：** 设为 `AUTH_UNKNOWN`，返回 `202`；不能启动 capture，先查询原 PSP 的授权结果。明确批准后才继续 capture；明确拒绝后才可允许新的支付尝试。
-2. **Capture 超时：** PSP 可能已收款，设为 `CAPTURE_UNKNOWN`，返回 `202`；不能重新创建支付或盲目再 capture。确认 capture 成功后再更新支付、ledger 和 outbox。
+2. **Capture 超时：** PSP 可能已收款，设为 `CAPTURE_UNKNOWN`，返回 `202`；不能重新创建支付或盲目再 capture。确认 capture 成功后再更新支付和 ledger。
 3. Recovery Worker 查同一家 PSP、对应的操作；PSP 也可能发 webhook。两条路径都使用条件更新，防止重复完成操作和重复记账。仍无法确认则等待、对账或人工处理，XO 订单保持 `PAYMENT_PENDING`。
 
 如果服务在调用 PSP 后、记录超时前崩溃，operation 可能仍是 `PENDING`。Worker 要扫描到期的 `PENDING / UNKNOWN` operation；根据其 `type` 和保存的引用恢复，不能假设 PSP 一定没收到。只有确认 PSP 的幂等保证时才能安全重发。
@@ -196,13 +231,13 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 | 同一订单 | 数据库原子约束：最多一个未决或已成功的尝试 | 双击或刷新时，即使 key 不同也不能同时发起两次扣款 |
 | 我们 -> PSP | AUTH 和 CAPTURE 分别保存稳定的 PSP key | **只有 PSP 保证幂等且仍在有效期内**，才可安全按约定重试对应操作 |
 | 本地完成 | 条件更新支付 + ledger 唯一约束，同一事务提交 | 并发响应、worker 和 webhook 不重复记录成功或记账 |
-| XO 订单通知 | 状态和 outbox 同事务；XO 在自己的事务里记录事件 ID 并条件更新订单 | 至少一次投递可能重复，但订单更新不重复生效 |
+| XO 订单状态 | 同步响应或查询支付状态，按当前尝试条件更新订单 | 重复查询不重复生效；状态可能短暂滞后 |
 
 **双击例子：** 同一 checkout 的两个请求到 XO，先复用同一个订单；到 Payment Service 后，即使带不同的 key，数据库也只允许一个仍可能成功的尝试。另一个返回已有支付或冲突，不再调用 PSP。只有第一次明确没有扣款，才允许新的尝试。若系统为同一个购物车创建了两个不同 checkout / 订单，单靠 Payment Service 的 `order_id` 约束不能跨订单去重。
 
 **保证边界：** PSP 不支持安全幂等时，不能因为“查不到”就认定没扣款：查询可能有延迟。我们可能必须保持 UNKNOWN 并人工处理。**最多扣一次是安全目标；最终自动完成还依赖 PSP 可用、查单能力和恢复机制，不能无条件承诺。**
 
-> "Messages can be delivered more than once. We use a unique key and an order-level constraint to prevent duplicate work. We also need the PSP's idempotency guarantee to make retries safe. If the result is still unknown, we wait instead of risking another charge."
+> "We use a unique key and an order-level constraint to prevent duplicate work. We also need the PSP's idempotency guarantee to make retries safe. If the result is still unknown, we wait instead of risking another charge."
 
 ## 8. 同步、异步和 failover
 
@@ -210,7 +245,7 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 
 - **同步优先：** 正常情况下等 PSP 返回，用户可以直接看到结果。代价是 PSP 慢时占用线程或连接，所以要设置超时、限流和资源隔离。
 - **异步恢复：** 超时返回 202；worker 例如每 5 秒扫描到期的 `PENDING / UNKNOWN` operation，分批领取，事务外查询 PSP。按 operation `type` 区分授权和 capture；未知时用退避和抖动安排下次查询。数字是示例，不是固定要求。
-- PSP webhook 要验签，先持久化再返回 2xx；按 PSP 账户和 `event_id` 去重。Webhook 可能在同步响应之前到达，因此请求 PSP 时带我们预先保存的 `operation_id` 作为引用，并保存无法立即匹配的事件。条件更新和 ledger 唯一约束防止并发重复完成。
+- PSP webhook 要验签，先持久化再返回 2xx；按 PSP 账户和 `event_id` 去重。Webhook 可能在同步响应之前到达：如果 PSP 支持，调用时带上预先保存的 `operation_id` 作为引用；无法立即匹配的事件要保存并稍后处理。条件更新和 ledger 唯一约束防止并发重复完成。
 
 ### Failover：先问是否已经发出去
 
@@ -229,7 +264,7 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 
 **Ledger：记录我们已确认的资金变化。** 例如 PSP 确认 capture £10 后，在本地同一个事务里更新支付并写一笔平衡的 journal：借记 PSP receivable £10、贷记 payment clearing £10。账户命名和会计规则是简化示例，需要财务确认；capture 不代表资金已到账。
 
-- 一笔 journal 包含同币种的平衡分录；对 `(payment_id, journal_type)` 建唯一约束，避免重复记账。状态更新、journal 和 outbox 要么一起提交，要么一起回滚。
+- 一笔 journal 包含同币种的平衡分录；对 `(payment_id, journal_type)` 建唯一约束，避免重复记账。状态更新和 journal 在同一个 Payment DB 事务中提交。
 - UNKNOWN 不记“已确认收款”。分录保持可审计；发现错误通过追加更正或冲销分录，不静默覆盖历史。
 
 **对账：发现我们和 PSP 的差异。** 定期比较 PSP 的 capture 记录与本地支付 / ledger，匹配 PSP 引用、金额、币种和操作类型。报告可能延迟，所以先区分“尚未到达”和真实差异；长期不一致则告警、查单并人工处理。
@@ -246,7 +281,7 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 >
 > "First, the customer clicks Pay and the request goes to XO. XO creates the order and starts a payment with an idempotency key. We save an authorization operation and a PSP key before calling the PSP. A database constraint stops the same order from having two active payment attempts."
 >
-> "If authorization succeeds, we save a capture operation with its own PSP key and capture the full amount. If capture succeeds, we update the payment, write the ledger entries and save an outbox event in one transaction. XO receives the result and marks the order paid."
+> "If authorization succeeds, we save a capture operation with its own PSP key and capture the full amount. If capture succeeds, we update the payment and write the ledger entries in one transaction. XO can use the response or query the payment status and mark the order paid."
 >
 > "If authorization or capture times out, we don't know the result. We return 202 and a worker checks the same operation with the PSP later. We don't start capture while authorization is unknown, and we don't switch providers while capture is unknown."
 >
@@ -266,7 +301,7 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 
 **Q3. Worker 和 webhook 同时收到成功怎么办？**
 
-> "Both use a conditional update. Only the one that confirms capture writes the ledger and outbox in the same transaction. The ledger also has a unique constraint."
+> "Both use a conditional update. Only the one that confirms capture writes the ledger in the same transaction. The ledger also has a unique constraint."
 
 **Q4. PSP 不支持幂等和可靠查单怎么办？**
 
@@ -280,4 +315,4 @@ XO 也可能在保存订单后、发起支付前崩溃：可在 XO 本地事务�
 
 > "They are two different operations. Each one needs its own key, so retries of authorization do not conflict with retries of capture. For each operation, we keep using the same key on a safe retry."
 
-**记忆顺序：** `click -> XO order -> save AUTH -> authorize -> save CAPTURE -> capture -> ledger + outbox -> XO 更新订单`。任一步结果未知：`202 -> 查询原操作 -> 对账 / 人工处理`。
+**记忆顺序：** `click -> XO order -> save AUTH -> authorize -> save CAPTURE -> capture -> 更新支付 + ledger -> XO 查询 / 更新订单`。任一步结果未知：`202 -> 查询原操作 -> 对账 / 人工处理`。
