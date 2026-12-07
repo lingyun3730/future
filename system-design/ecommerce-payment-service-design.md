@@ -67,26 +67,33 @@ XO 可以定期查询仍为 `PAYMENT_PENDING` 的订单，不依赖用户一直�
 
 ## 3. API：一个 Pay 按钮，两步支付
 
-以下是**我们自己的示例 API**，不是某个 PSP 的真实接口。Authorization 和 capture 是两个操作，不需要用户点两次。
+以下是**我们自己的示例 API**，不是某个 PSP 的真实接口。Authorization 和 capture 是两个操作，不需要用户点两次。只列必要的接口和字段。
 
-```text
-Browser -> XO
-POST /checkouts/{checkout_id}/pay
-{ "payment_token": "tok_..." }
-GET /checkouts/{checkout_id}/payment
+| 调用方 -> 被调用方 | 接口 | 作用 |
+| --- | --- | --- |
+| Browser -> XO | `POST /checkouts/{checkout_id}/pay` | 用户点击 Pay，带支付 token |
+| Browser -> XO | `GET /checkouts/{checkout_id}/payment` | 页面轮询支付结果 |
+| XO -> Payment Service | `POST /payments` | 创建支付尝试并启动 authorization |
+| XO -> Payment Service | `GET /payments/{payment_id}` | 按 ID 查支付状态 |
+| XO -> Payment Service | `GET /payments/by-attempt?order_id=...` | 没拿到 `payment_id` 时，按订单和 `client_key` 查这次尝试 |
+| PSP -> Payment Service | `POST /webhooks/psp` | PSP 异步通知结果（验签后处理） |
 
-XO -> Payment Service
-POST /payments
-Idempotency-Key: <client_key>
-{ "order_id": "ord_123", "payment_token": "tok_..." }
+**`POST /payments` 请求字段**
 
-GET /payments/{payment_id}
-GET /payments/by-attempt?order_id=ord_123
-Idempotency-Key: <client_key>
+| 字段 | 位置 | 含义和作用 |
+| --- | --- | --- |
+| `Idempotency-Key`（即 `client_key`） | Header | XO 为**一次支付尝试**生成并保存的 key。同一次尝试重试时复用，用来防重复；明确失败后的新尝试才换新 key |
+| `order_id` | Body | 要支付的订单。金额不由浏览器传入，Payment Service 据此读取服务端冻结的订单快照 |
+| `payment_token` | Body | 卡的 token，我们不接触卡号 |
 
-PSP -> Payment Service
-POST /webhooks/psp
-```
+`GET /payments/by-attempt` 同样带 `order_id` 和 `Idempotency-Key`（`client_key`）。
+
+**响应字段（成功或处理中的响应都是同一个形状）**
+
+| 字段 | 含义和作用 |
+| --- | --- |
+| `payment_id` | 这次支付尝试的 ID，之后查询用 |
+| `status` | 支付当前状态，见下表 |
 
 `POST /payments` 创建支付尝试并启动 authorization；授权确认成功后，Payment Service 内部自动创建并执行全额 capture，不需要 XO 再发一次付款请求。如果以后需要手动 capture，可另加内部接口 `POST /payments/{payment_id}/capture`，它也需要自己的幂等键；**本例不是这个模式**。
 
@@ -107,37 +114,84 @@ XO 验证用户和订单；Payment Service 认证 XO，并获取或验证服务�
 
 ## 4. DB：订单、支付和操作
 
-XO 和 Payment Service 各有自己的数据库，**不是一个跨服务事务**。一笔订单可以有多次**明确失败后**的新支付尝试；每次尝试保存一条记录，不能把未知的旧尝试覆盖掉。
+XO 和 Payment Service 各有自己的数据库，**不是一个跨服务事务**。一笔订单可以有多次**明确失败后**的新支付尝试；每次尝试保存一条记录，不能把未知的旧尝试覆盖掉。只列必要的字段（审计用的创建/更新时间等省略）。
 
-| 数据 | 关键内容 | 作用 |
-| --- | --- | --- |
-| `orders`（XO） | `order_id` (PK), `checkout_id`, `customer_id`, `amount`, `currency`, `status`, `current_attempt_key` | 记录订单金额、状态和当前支付尝试 |
-| `payments` | `payment_id` (PK), `order_id`, `client_key`, `request_hash`, `amount`, `currency`, `status` | 一条记录是一笔支付尝试的**整体状态** |
-| `payment_operations` | `operation_id` (PK), `payment_id`, `type`, `status`, `psp_key`, `psp_reference`, `next_check_at`, `lease_owner`, `lease_until` | 一条记录对应一次 AUTH 或 CAPTURE 操作，分别记录恢复信息 |
-| `ledger` | `journal_id`, `payment_id`, 平衡的借贷分录 | 记录已确认的资金变化；一个成功 capture 只记一次 |
-| `webhook_inbox` | PSP 账户、`event_id`, 处理状态 | 持久化并去重 PSP webhook |
+**`orders`（XO 的库）：订单和当前支付尝试**
 
-- `checkout_id` 在结账开始时稳定生成；XO 用唯一约束防止同一 checkout 因双击创建两个订单。刷新或重试要复用这个 checkout；不能在旧 checkout 结果未知时自动创建新的 checkout。
-- Payment Service 对 `(order_id, client_key)` 建唯一约束，保存请求指纹；同 key、不同请求返回冲突。`client_key` 是 XO 为一次支付尝试保存的请求 key。
-- Payment Service 再对 `order_id` 建数据库约束，保证同一订单**最多一个仍可能成功的尝试**，且已有成功扣款时不能再创建尝试。下面的索引是 PostgreSQL 示例；不能只靠前端按钮禁用。
-- 本例一次支付只支持**一次授权和一次全额 capture 操作**，`UNIQUE(payment_id, type)` 防止重复创建；网络重试复用同一操作。`AUTH` 和 `CAPTURE` 各有一个在调用前保存的 `psp_key`；是否可安全重发由 PSP 的约定和有效期决定。
-- XO 从可信购物车计算并冻结金额；Payment Service 验证 XO 身份及可信订单快照，不信任浏览器传入的价格。金额使用最小货币单位的整数加币种；调用前检查用户对订单的权限。
+| 字段 | 含义和作用 |
+| --- | --- |
+| `order_id` (PK) | 订单 ID |
+| `checkout_id` (UNIQUE) | 结账会话 ID，结账开始时稳定生成；唯一约束防止双击创建两个订单。刷新或重试复用它；旧 checkout 结果未知时不能自动创建新的 |
+| `amount`, `currency` | 服务端冻结的金额（最小货币单位的整数）和币种；不信任浏览器传来的价格 |
+| `status` | `CREATED -> PAYMENT_PENDING -> PAID`（授权明确拒绝时可记 `PAYMENT_FAILED`） |
+| `current_attempt_key` | 当前支付尝试的 `client_key`；刷新或重试复用它，明确失败后才换新的 |
 
-金额用 `BIGINT`，币种用 ISO 代码；ID 可用 UUID 或其他唯一字符串，时间用带时区的时间戳。Payment DB 内的 operation 用外键关联 payment；两个服务各自的 DB 之间没有跨库外键。
+**`payments`（Payment Service 的库）：一笔支付尝试的整体状态**
+
+| 字段 | 含义和作用 |
+| --- | --- |
+| `payment_id` (PK) | 这次尝试的 ID |
+| `order_id` | 属于哪个订单 |
+| `client_key` | XO 传来的尝试 key；和 `order_id` 一起唯一，用来识别重试 |
+| `request_hash` | 首次请求内容的指纹；同 key 但内容不同时返回 409 |
+| `amount`, `currency` | 从订单快照取得的金额和币种，用于调用 PSP 和核对 |
+| `status` | 整体状态，见第 5 节状态机 |
+
+**`payment_operations`（Payment Service 的库）：每次对 PSP 的调用**
+
+| 字段 | 含义和作用 |
+| --- | --- |
+| `operation_id` (PK) | 一次 AUTH 或 CAPTURE 操作的 ID |
+| `payment_id` | 属于哪笔支付；和 `type` 一起唯一，一次支付最多一个 AUTH、一个 CAPTURE |
+| `type` | `AUTH` 或 `CAPTURE` |
+| `status` | `PENDING / SUCCESS / FAILED / UNKNOWN`；超时是 UNKNOWN，不是失败 |
+| `psp_key` | 调用前保存的、传给 PSP 的幂等键；可以安全重发还取决于 PSP 的约定和有效期 |
+| `psp_reference` | PSP 返回的引用；AUTH 的引用用于关联后续 capture，也用于查单 |
+| `next_check_at` | worker 什么时候再来处理这条 PENDING/UNKNOWN |
+| `lease_owner`, `lease_until` | worker 的租约，减少并发处理；过期后别人可接手，**不能代替 PSP 幂等** |
+
+**`ledger`：已确认的资金变化**
+
+| 字段 | 含义和作用 |
+| --- | --- |
+| `journal_id` (PK) | 一笔 journal |
+| `payment_id`, `journal_type` | 对哪笔支付、什么类型；两者唯一，一次成功 capture 只记一次 |
+| 分录（账户、借贷方向、金额、币种） | 同币种平衡的借贷分录 |
+
+**`webhook_inbox`：PSP 通知的去重**
+
+| 字段 | 含义和作用 |
+| --- | --- |
+| `psp_account`, `event_id` | 哪个 PSP 账户的哪个事件；两者唯一，重复通知只处理一次 |
+| `payload`, `status` | 原始内容和处理状态，先持久化再处理 |
+
+**约束：每个约束防什么**
+
+| 约束 | 防什么 |
+| --- | --- |
+| `orders(checkout_id)` 唯一 | 同一个 checkout 双击创建两个订单 |
+| `payments(order_id, client_key)` 唯一 | 同一次尝试的重试；配合 `request_hash` 识别同 key 不同内容 |
+| `payments(order_id)` 部分唯一（见下） | 同一订单用不同 key 并发发起，同时存在两个可能成功的尝试 |
+| `payment_operations(payment_id, type)` 唯一 | 重复创建 AUTH 或 CAPTURE 操作 |
+| `ledger(payment_id, journal_type)` 唯一 | 重复记账 |
+| `webhook_inbox(psp_account, event_id)` 唯一 | 重复处理 PSP 通知 |
+
+- Payment Service 验证 XO 身份及可信订单快照；调用前检查用户对订单的权限。XO 和 Payment Service 之间没有跨库外键，Payment DB 内的 operation 用外键关联 payment。
+- ID 可用 UUID 或其他唯一字符串；时间用带时区的时间戳。
 
 **例子：订单 £10，授权成功，capture 正在处理**
 
-| 表 | 示例记录 |
+| 表 | 示例记录（按上面字段顺序，只列主要字段） |
 | --- | --- |
-| `orders` | `ord_1, checkout_1, 1000, GBP, PAYMENT_PENDING` |
-| `payments` | `pay_1, ord_1, 1000, GBP, CAPTURE_PENDING` |
-| `payment_operations` | `op_1, pay_1, AUTH, SUCCESS, auth_key_1, auth_ref_1` |
-| `payment_operations` | `op_2, pay_1, CAPTURE, PENDING, capture_key_1` |
+| `orders` | `order_id=ord_1, checkout_id=checkout_1, amount=1000, currency=GBP, status=PAYMENT_PENDING` |
+| `payments` | `payment_id=pay_1, order_id=ord_1, amount=1000, currency=GBP, status=CAPTURE_PENDING` |
+| `payment_operations` | `op_1, pay_1, type=AUTH, status=SUCCESS, psp_key=auth_key_1, psp_reference=auth_ref_1` |
+| `payment_operations` | `op_2, pay_1, type=CAPTURE, status=PENDING, psp_key=capture_key_1` |
 
 授权成功的 `auth_ref_1` 用于关联后续 capture；PSP 具体需要哪些字段，要按其接口确认。只有 `op_2` 确认成功，订单才变成 PAID 并记录 capture ledger。
 
 ```sql
--- 以下是约束示意，不是完整建表 DDL
+-- 以下是 PostgreSQL 约束示意，不是完整建表 DDL；不能只靠前端按钮禁用防重复
 CREATE UNIQUE INDEX one_order_per_checkout ON orders(checkout_id);
 CREATE UNIQUE INDEX one_request_per_order ON payments(order_id, client_key);
 CREATE UNIQUE INDEX one_operation_per_type ON payment_operations(payment_id, type);
