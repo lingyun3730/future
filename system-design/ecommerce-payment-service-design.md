@@ -69,6 +69,20 @@ XO 可以定期查询仍为 `PAYMENT_PENDING` 的订单，不依赖用户一直�
 
 以下是**我们自己的示例 API**，不是某个 PSP 的真实接口。Authorization 和 capture 是两个操作，不需要用户点两次。只列必要的接口和字段。
 
+### 3.1 调用顺序
+
+API 有两层：**浏览器调 XO，XO 调 Payment Service**。浏览器永远不直接调 Payment Service。
+
+1. 浏览器用 PSP 的 SDK 拿到 `payment_token`（卡号只发给 PSP）。
+2. 用户点 Pay：浏览器 -> XO `POST /checkouts/{checkout_id}/pay`，body 只有 `payment_token`。
+3. XO 校验用户和订单，取出服务端冻结的金额；生成并保存这次尝试的 `client_key`。
+4. XO -> Payment Service `POST /payments`，带 `Idempotency-Key`、`order_id`、`payment_token`。
+5. Payment Service 先落库，再调 PSP authorize；成功后自动 capture。
+6. Payment Service 返回 `payment_id` 和 `status`；XO 据此更新订单，并回复浏览器。
+7. 如果是 `202`（处理中或未知），浏览器轮询 `GET /checkouts/{checkout_id}/payment`，XO 去查 Payment Service。
+
+### 3.2 接口一览
+
 | 调用方 -> 被调用方 | 接口 | 作用 |
 | --- | --- | --- |
 | Browser -> XO | `POST /checkouts/{checkout_id}/pay` | 用户点击 Pay，带支付 token |
@@ -78,24 +92,49 @@ XO 可以定期查询仍为 `PAYMENT_PENDING` 的订单，不依赖用户一直�
 | XO -> Payment Service | `GET /payments/by-attempt?order_id=...` | 没拿到 `payment_id` 时，按订单和 `client_key` 查这次尝试 |
 | PSP -> Payment Service | `POST /webhooks/psp` | PSP 异步通知结果（验签后处理） |
 
-**`POST /payments` 请求字段**
+### 3.3 Browser -> XO：`POST /checkouts/{checkout_id}/pay`
+
+用户点 Pay 时调用。**浏览器只传 `payment_token`**；`order_id` 由 XO 从 `checkout_id` 查出，金额用服务端冻结的值，`client_key` 由 XO 生成并保存，浏览器都不传。
+
+```text
+POST /checkouts/chk_1/pay
+{ "payment_token": "tok_abc" }
+
+200 { "status": "PAID" }          # 支付完成
+202 { "status": "PROCESSING" }    # 还在处理，页面轮询 GET /checkouts/chk_1/payment
+200 { "status": "FAILED" }        # 明确失败，用户可重试
+```
+
+XO 回给浏览器的 `status` 只有 `PAID / PROCESSING / FAILED`，不暴露 PSP 细节。
+
+### 3.4 XO -> Payment Service：`POST /payments`
+
+创建支付尝试并启动 authorization；授权确认成功后，Payment Service **内部自动**创建并执行全额 capture，XO 不需要再发一次付款请求。如果以后需要手动 capture，可另加 `POST /payments/{payment_id}/capture`，它也需要自己的幂等键；**本例不是这个模式**。
+
+**请求**
 
 | 字段 | 位置 | 含义和作用 |
 | --- | --- | --- |
 | `Idempotency-Key`（即 `client_key`） | Header | XO 为**一次支付尝试**生成并保存的 key。同一次尝试重试时复用，用来防重复；明确失败后的新尝试才换新 key |
-| `order_id` | Body | 要支付的订单。金额不由浏览器传入，Payment Service 据此读取服务端冻结的订单快照 |
+| `order_id` | Body | 要支付的订单。Payment Service 据此读取服务端冻结的订单快照（金额、币种） |
 | `payment_token` | Body | 卡的 token，我们不接触卡号 |
 
-`GET /payments/by-attempt` 同样带 `order_id` 和 `Idempotency-Key`（`client_key`）。
-
-**响应字段（成功或处理中的响应都是同一个形状）**
+**响应（所有结果都是同一个形状）**
 
 | 字段 | 含义和作用 |
 | --- | --- |
 | `payment_id` | 这次支付尝试的 ID，之后查询用 |
-| `status` | 支付当前状态，见下表 |
+| `status` | 支付当前状态，见第 5 节状态机 |
 
-`POST /payments` 创建支付尝试并启动 authorization；授权确认成功后，Payment Service 内部自动创建并执行全额 capture，不需要 XO 再发一次付款请求。如果以后需要手动 capture，可另加内部接口 `POST /payments/{payment_id}/capture`，它也需要自己的幂等键；**本例不是这个模式**。
+```text
+POST /payments
+Idempotency-Key: key_1
+{ "order_id": "ord_1", "payment_token": "tok_abc" }
+
+200 { "payment_id": "pay_1", "status": "CAPTURED" }
+```
+
+**HTTP 状态码和 `status` 的对应**
 
 | 结果 | 示例响应 |
 | --- | --- |
@@ -106,7 +145,17 @@ XO 可以定期查询仍为 `PAYMENT_PENDING` 的订单，不依赖用户一直�
 | 相同 key、请求内容不同 | `409` |
 | 订单或请求无效 | `400 / 422`，不调用 PSP |
 
-XO 验证用户和订单；Payment Service 认证 XO，并获取或验证服务端冻结的订单快照。**不信任浏览器传入的金额。** PSP 的 webhook 按供应商协议验签后处理，`GET` 查询也必须经过授权。
+### 3.5 查询和 webhook
+
+| 接口 | 参数 | 返回 | 什么时候用 |
+| --- | --- | --- | --- |
+| `GET /payments/{payment_id}` | 路径里的 `payment_id` | `payment_id`, `status` | 已经拿到 `payment_id`，轮询状态 |
+| `GET /payments/by-attempt` | `order_id` + `Idempotency-Key`（`client_key`） | 同上 | `POST` 超时，没拿到 `payment_id` |
+| `POST /webhooks/psp` | PSP 发来的事件 | `200` | PSP 异步通知结果；验签、按 `event_id` 去重后再更新状态 |
+
+### 3.6 安全和超时
+
+XO 验证用户和订单；Payment Service 认证 XO，并获取或验证服务端冻结的订单快照。**不信任浏览器传入的金额。** `GET` 查询也必须经过授权。
 
 如果 XO 因超时没有拿到 `payment_id`，可用 `order_id` 和原 `client_key` 查该尝试，或在请求数据仍可安全使用时用原 key 重试 `POST /payments`。查不到不一定意味着原请求不可能晚到；不能仅凭查不到就换 key 发起新支付。
 
