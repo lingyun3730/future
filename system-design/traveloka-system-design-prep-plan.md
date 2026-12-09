@@ -5,7 +5,7 @@
 
 ## 0. 先确认的事（TODO）
 
-- [ ] 问 HR：每轮时长、形式（白板/共享文档/在线画图）、是否有语言要求、system design 是否有题目范围提示。
+- [ ] 问 HR：每轮时长、形式（白板/共享文档/在线画图）、**面试语言（中文还是英文）**、system design 是否有题目范围提示。
 - [ ] 面试官的职位（如果能知道）：决定追问深度。
 - [ ] 为什么 Traveloka（真实动机，不编造）：[TODO]
 
@@ -13,7 +13,7 @@
 
 1. 4 道核心题能在 45–60 分钟内讲完整：澄清 → API → 数据 → 高层图 → 深入 → 扩展 → 取舍。
 2. 5 个通用技术点能随口说清"选什么、为什么、代价"。
-3. 英文口述简单、自然，每个答案先结论。
+3. 用中文把思路讲清楚，基础术语保留英文（如 idempotency、saga、outbox、bulkhead），不要求全英文口述。
 4. 每道题至少准备 3 个"故障场景"的回答（超时、重复请求、崩溃）。
 
 ## 2. 题目清单和优先级
@@ -132,7 +132,7 @@
 | 9 | 补弱点（根据模拟 1），重做不好的部分 | 更新要点 |
 | 10 | **整套模拟 2**：聚合搜索或通知，同样流程 | 反馈清单 |
 | 11 | 通用追问：数据库扩展、缓存、容灾、一致性（不主动讲 CAP） | 追问问答小抄 |
-| 12 | 英文口述：开场、澄清句式、取舍句式、卡壳话术 | 英文小抄 |
+| 12 | 口述练习：开场、澄清句式、取舍句式、卡壳话术（中文为主，术语用英文） | 口述小抄 |
 | 13 | **整套模拟 3**：随机题，加时间压力 | 反馈清单 |
 | 14 | 复习小抄、BQ 故事、问面试官的问题；休息 | 最终小抄 |
 
@@ -149,9 +149,17 @@
 ## 8. 回答的固定形状
 
 - 结论 → 原因 → 取舍：
-  "I use X, because Y. The trade-off is Z."
-- 先澄清，边画边讲，说明范围外的部分，结尾问"Does this match what you had in mind?"。
-- 不确定时说假设："I'll assume X, is that okay?"
+  "我用 X，因为 Y；代价是 Z。"
+- 先澄清，边画边讲，说明范围外的部分，结尾问"这样和你想的一致吗？"。
+- 不确定时说假设："我先假设 X，可以吗？"
+
+## 开场（可直接用）
+
+> 画图之前，我先确认一下范围和关键需求。然后先画一条最简单的 happy path，再一步步加上可靠性、扩展性和故障处理。
+
+如果面试用英文，再临时切换成英文版：
+
+> Before I draw, let me clarify the scope and the key requirements. Then I'll start with a simple happy path, and add reliability, scaling and failure handling step by step.
 
 ## 9. 进度记录
 
@@ -163,9 +171,5 @@
 | 通知系统 | 未开始 | |
 | 附近搜索 | 未开始 | |
 | 模拟面试 1 / 2 / 3 | 未开始 | |
-| 英文小抄 | 未开始 | |
+| 口述小抄（中文，术语英文） | 未开始 | |
 | 问 HR 面试形式 | 未开始 | |
-
-## 10. 英文开场（可直接用）
-
-> Before I draw, let me clarify the scope and the key requirements. Then I'll start with a simple happy path, and add reliability, scaling and failure handling step by step.
