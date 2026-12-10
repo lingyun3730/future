@@ -71,7 +71,11 @@ flowchart LR
 - **Booking Service**：无状态，所有库存和订单变更在**数据库事务**里完成，是正确性的唯一来源。
 - **Expire Worker**：扫描过期的 `HELD` 订单并释放库存。
 - **Outbox + CDC + Kafka**：Booking Service **只写 DB**（状态变更和 outbox 同事务），不直接写 Kafka；CDC 读取 outbox 再发到 Kafka，避免"DB 与 Kafka 双写"不一致。无 CDC 时可用轮询 outbox 的发送进程替代。
-- **Reconciliation Job**：以订单为准校对库存，兜底发现偏差。
+- **Payment Service**：负责与 PSP 交互（扣款、退款、查单），以 `payment_id` / `refund_id` 作幂等键；订单服务只关心结果。
+- **Refund Worker**：消费 `BookingCancelled`、`RefundRequested` 事件，按 `refunds` 表调用 Payment Service 退款；超时标记 UNKNOWN 并用 `refund_id` 查单，失败重试，重试用尽转人工；成功后更新 `refunds` 状态。退款与取消解耦，所以取消接口不会被 PSP 慢拖住。
+- **Notification Service**：消费 `BookingConfirmed`、`BookingExpired`、`BookingCancelled` 等事件，发邮件、短信、推送；按 `event_id` 去重，失败重试并进入 DLQ；通知失败**不影响**订单状态。
+- **Supplier Adapter**：消费 `SupplierConfirmRequested`，调用外部供应商 book；超时用同一 `client_ref` 查单，明确失败才触发补偿（`RefundRequested`）。屏蔽各供应商接口差异。
+- **Reconciliation Job**：以订单为准校对库存，兜底发现偏差；同时对账订单与支付、供应商的状态。
 
 ---
 
