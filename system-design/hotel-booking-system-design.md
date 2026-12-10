@@ -56,8 +56,8 @@ flowchart LR
     BS --> DB[(MySQL 主库<br/>inventory bookings payments refunds outbox)]
     BS --> PAY[Payment Service]
     PAY --> PSP[第三方 PSP]
-    BS --> MQ[[Kafka]]
-    DB -. CDC 或 outbox 轮询 .-> MQ
+    DB -- binlog --> CDC[CDC 如 Debezium<br/>读取 outbox 表]
+    CDC --> MQ[[Kafka]]
     MQ --> NS[Notification Service]
     MQ --> RW[Refund Worker]
     MQ --> SUP[Supplier Adapter]
@@ -70,7 +70,7 @@ flowchart LR
 - **Search Service**：只读，走 ES + Redis，容忍短暂过期。
 - **Booking Service**：无状态，所有库存和订单变更在**数据库事务**里完成，是正确性的唯一来源。
 - **Expire Worker**：扫描过期的 `HELD` 订单并释放库存。
-- **Outbox + Kafka**：状态变更和事件同事务写入，保证事件不丢。
+- **Outbox + CDC + Kafka**：Booking Service **只写 DB**（状态变更和 outbox 同事务），不直接写 Kafka；CDC 读取 outbox 再发到 Kafka，避免"DB 与 Kafka 双写"不一致。无 CDC 时可用轮询 outbox 的发送进程替代。
 - **Reconciliation Job**：以订单为准校对库存，兜底发现偏差。
 
 ---
